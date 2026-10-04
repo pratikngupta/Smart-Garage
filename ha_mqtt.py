@@ -98,10 +98,11 @@ class HomeAssistantMQTTBridge:
             "sw_version": "1.0.0",
         }
 
-        # 1. Cover Entity (Garage Door)
+        # 1. Cover Entity (Camera Vision) -> cover.garage_camera_vision
         cover_config = {
-            "name": "Garage Door",
-            "unique_id": "garage_camera_door",
+            "name": "Garage Camera Vision",
+            "unique_id": "garage_camera_vision_door",
+            "object_id": "garage_camera_vision",
             "device_class": "garage",
             "state_topic": STATE_TOPIC,
             "position_topic": POSITION_TOPIC,
@@ -118,19 +119,40 @@ class HomeAssistantMQTTBridge:
             "device": device_info,
         }
         self.client.publish(
-            f"{self.discovery_prefix}/cover/garage_camera/door/config",
+            f"{self.discovery_prefix}/cover/garage_camera/vision/config",
             json.dumps(cover_config),
             qos=1,
             retain=True,
         )
 
-        # 2. Confidence Sensor
+        # 2. Position Sensor -> sensor.garage_camera_position
+        pos_sensor_config = {
+            "name": "Garage Camera Door Position",
+            "unique_id": "garage_camera_door_position",
+            "object_id": "garage_camera_door_position",
+            "state_topic": POSITION_TOPIC,
+            "unit_of_measurement": "%",
+            "state_class": "measurement",
+            "icon": "mdi:garage-open-variant",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/sensor/garage_camera/position/config",
+            json.dumps(pos_sensor_config),
+            qos=1,
+            retain=True,
+        )
+
+        # 3. Confidence Sensor -> sensor.garage_camera_confidence
         sensor_config = {
-            "name": "Garage Door Confidence",
+            "name": "Garage Camera Detection Confidence",
             "unique_id": "garage_camera_door_confidence",
+            "object_id": "garage_camera_confidence",
             "state_topic": CONFIDENCE_TOPIC,
             "unit_of_measurement": "%",
             "state_class": "measurement",
+            "icon": "mdi:percent",
             "availability_topic": AVAILABILITY_TOPIC,
             "device": device_info,
         }
