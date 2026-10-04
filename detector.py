@@ -422,7 +422,13 @@ def detect_garage_status(
     # 5. Annotation / Visualization
     annotated_saved_path = None
     if annotate or output_annotated_path:
-        annotated_img = img_color.copy()
+        # In low-light / IR mode, annotate on top of the enhanced (brightened) frame
+        # so the web dashboard shows a visible, detail-rich image instead of a dark frame.
+        if _lowlight:
+            enhanced_bgr = cv2.merge([enhanced_gray_full, enhanced_gray_full, enhanced_gray_full])
+            annotated_img = enhanced_bgr
+        else:
+            annotated_img = img_color.copy()
 
         # Modern vibrant status colors (BGR)
         if status == "CLOSED":
@@ -567,6 +573,7 @@ def detect_garage_status(
         "y_pos": detected_y,
         "marker_box": marker_box,
         "annotated_path": annotated_saved_path,
+        "lowlight": _lowlight,
     }
 
 

@@ -49,6 +49,7 @@ class DashboardState:
         self.last_updated = datetime.now().isoformat()
         self.latest_frame_jpeg: Optional[bytes] = None
         self.frame_id = 0
+        self.lowlight = False
         self.events: List[Dict[str, Any]] = [
             {
                 "time": datetime.now().strftime("%H:%M:%S"),
@@ -103,6 +104,7 @@ class DashboardState:
             self.motion = motion
             self.last_updated = datetime.now().isoformat()
             self.frame_id += 1
+            self.lowlight = bool(detection.get("lowlight", False))
 
             if jpeg_bytes:
                 self.latest_frame_jpeg = jpeg_bytes
@@ -141,6 +143,7 @@ class DashboardState:
                 "frame_id": self.frame_id,
                 "events": self.events[:15],
                 "ha_configured": self.ha_configured,
+                "lowlight": self.lowlight,
             }
 
     def get_latest_jpeg(self) -> Optional[bytes]:
@@ -930,11 +933,19 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="feed-live-rec"></div>
           <span>VISION HUD ACTIVE</span>
         </div>
+        <div id="irBadge" style="display:none; position:absolute; top:12px; right:12px;
+             background:rgba(88,28,135,0.85); backdrop-filter:blur(8px);
+             padding:5px 11px; border-radius:8px; border:1px solid rgba(167,139,250,0.5);
+             font-family:'JetBrains Mono',monospace; font-size:0.72rem; color:#DDD6FE;
+             display:none; align-items:center; gap:6px;">
+          <span style="font-size:0.9em;">🌙</span>
+          <span>IR ENHANCED</span>
+        </div>
       </div>
 
       <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.75rem; color:var(--text-dark); font-family:'JetBrains Mono',monospace;">
         <span id="lastUpdatedTime">Last sync: --</span>
-        <span>Resolution: 2304x1296 (Corridor ROI)</span>
+        <span id="feedModeLabel">Resolution: 2304x1296 (Corridor ROI)</span>
       </div>
     </div>
   </div>
@@ -1053,6 +1064,19 @@ HTML_PAGE = """<!DOCTYPE html>
             <span class="timeline-badge">${ev.status || 'EVENT'}</span>
           </div>
         `).join('');
+      }
+
+      // IR badge + feed mode label
+      const irBadge = document.getElementById('irBadge');
+      const feedModeLabel = document.getElementById('feedModeLabel');
+      if (data.lowlight) {
+        irBadge.style.display = 'flex';
+        feedModeLabel.innerText = '🌙 Low-Light Enhanced · 2304x1296';
+        feedModeLabel.style.color = '#A78BFA';
+      } else {
+        irBadge.style.display = 'none';
+        feedModeLabel.innerText = 'Resolution: 2304x1296 (Corridor ROI)';
+        feedModeLabel.style.color = '';
       }
 
       // Refresh camera image
