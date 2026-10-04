@@ -43,9 +43,10 @@ DOOR_FRAME_FLOOR = 1075
 # Match confidence threshold
 DEFAULT_THRESHOLD = 0.65
 
-# Shared CLAHE contrast normalizer and template cache to boost inference speed
+# Shared CLAHE contrast normalizer and precomputed template cache
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 _TEMPLATE_CACHE: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+_PRESCALED_BANK: Dict[Tuple[float, float], list] = {}
 
 
 def get_cached_template(template_path: Union[str, Path]) -> Tuple[np.ndarray, np.ndarray]:
@@ -63,22 +64,40 @@ def get_cached_template(template_path: Union[str, Path]) -> Tuple[np.ndarray, np
     return _TEMPLATE_CACHE[key]
 
 
-def get_template_bank(primary_template_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH) -> list:
-    """Loads all available illumination templates (Daylight, Dusk, Night) to ensure high confidence 24/7."""
-    bank = []
-    primary = Path(primary_template_path).resolve()
-    if primary.exists():
-        bank.append(get_cached_template(primary))
+def get_prescaled_bank(scale_x: float, scale_y: float, primary_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH) -> list:
+    """Returns pre-computed scaled template representations to eliminate cv2.resize latency during inference."""
+    cache_key = (round(scale_x, 4), round(scale_y, 4))
+    if cache_key in _PRESCALED_BANK:
+        return _PRESCALED_BANK[cache_key]
 
-    # Also check templates folder for lighting variations (tag_day.png, tag_dusk.png)
+    # Gather distinct templates (day & dusk)
+    distinct_paths = []
+    primary = Path(primary_path).resolve()
     templates_dir = primary.parent
-    for variation_name in ["tag_day.png", "tag_dusk.png"]:
-        var_path = templates_dir / variation_name
-        if var_path.exists() and var_path != primary:
-            try:
-                bank.append(get_cached_template(var_path))
-            except Exception:
-                pass
+
+    # Prefer day and dusk templates
+    for name in ["tag_dusk.png", "tag_day.png"]:
+        p = templates_dir / name
+        if p.exists() and p not in distinct_paths:
+            distinct_paths.append(p)
+
+    if not distinct_paths and primary.exists():
+        distinct_paths.append(primary)
+
+    # Pre-scale for target resolution
+    bank = []
+    scales = (1.00, 0.95, 1.05)
+    for p in distinct_paths:
+        _, t_gray = get_cached_template(p)
+        th, tw = t_gray.shape[:2]
+        s_dict = {}
+        for s in scales:
+            rw = int(tw * s * scale_x)
+            rh = int(th * s * scale_y)
+            s_dict[s] = cv2.resize(t_gray, (rw, rh), interpolation=cv2.INTER_AREA)
+        bank.append(((tw, th), s_dict))
+
+    _PRESCALED_BANK[cache_key] = bank
     return bank
 
 
@@ -128,14 +147,14 @@ def detect_garage_status(
     else:
         raise TypeError(f"Unsupported image input type: {type(image_input)}")
 
-    # 2. Load cached template bank (invariant to daytime sunlight vs evening shadows)
-    template_bank = get_template_bank(template_path)
-
     h_img, w_img = img_color.shape[:2]
 
     # Scale calibrated coordinates if image resolution is different from 2304x1296
     scale_x = w_img / 2304.0
     scale_y = h_img / 1296.0
+
+    # Retrieve pre-scaled template bank (zero cv2.resize operations during inference)
+    prescaled_bank = get_prescaled_bank(scale_x, scale_y, template_path)
 
     y_closed = int(Y_TAG_CLOSED * scale_y)
     y_open = int(Y_TAG_OPEN * scale_y)
@@ -152,32 +171,41 @@ def detect_garage_status(
     corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
     corridor_gray = _CLAHE.apply(cv2.cvtColor(corridor_color, cv2.COLOR_BGR2GRAY))
 
-    # 4. Multi-scale template matching across illumination bank within vertical corridor
+    # 4. Multi-scale template matching with Early-Exit optimization
     best_score = -1.0
     best_loc: Optional[Tuple[int, int]] = None
     best_scale = 1.0
-    best_template_shape = None
+    best_orig_shape = None
 
-    scales = (0.90, 0.95, 1.00, 1.05, 1.10)
-    for _, tpl_gray in template_bank:
-        th, tw = tpl_gray.shape[:2]
-        for s in scales:
-            resized_w = int(tw * s * scale_x)
-            resized_h = int(th * s * scale_y)
-            if resized_h >= corridor_gray.shape[0] or resized_w >= corridor_gray.shape[1]:
-                continue
+    # Test baseline scale 1.0 first across lighting templates
+    for (tw, th), s_dict in prescaled_bank:
+        res = cv2.matchTemplate(corridor_gray, s_dict[1.00], cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val > best_score:
+            best_score = max_val
+            best_loc = max_loc
+            best_scale = 1.00
+            best_orig_shape = (tw, th)
 
-            resized_tpl = cv2.resize(
-                tpl_gray, (resized_w, resized_h), interpolation=cv2.INTER_AREA
-            )
-            res = cv2.matchTemplate(corridor_gray, resized_tpl, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        # Early exit: if scale 1.0 already gives high confidence (>= 88%), tag is locked!
+        if best_score >= 0.88:
+            break
 
-            if max_val > best_score:
-                best_score = max_val
-                best_loc = max_loc
-                best_scale = s
-                best_template_shape = (tw, th)
+    # If scale 1.0 did not achieve high confidence, evaluate slight tilt/scale variants
+    if best_score < 0.88:
+        for (tw, th), s_dict in prescaled_bank:
+            for s in (0.95, 1.05):
+                res = cv2.matchTemplate(corridor_gray, s_dict[s], cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                if max_val > best_score:
+                    best_score = max_val
+                    best_loc = max_loc
+                    best_scale = s
+                    best_orig_shape = (tw, th)
+                if best_score >= 0.88:
+                    break
+            if best_score >= 0.88:
+                break
 
     # End inference timer
     inference_ms = round((time.perf_counter() - t_start) * 1000, 1)
@@ -186,8 +214,8 @@ def detect_garage_status(
     marker_box = None
     detected_y = None
 
-    if tag_detected and best_loc is not None and best_template_shape is not None:
-        tw, th = best_template_shape
+    if tag_detected and best_loc is not None and best_orig_shape is not None:
+        tw, th = best_orig_shape
         scaled_w = int(tw * best_scale * scale_x)
         scaled_h = int(th * best_scale * scale_y)
         global_x = c_xmin + best_loc[0]
