@@ -9,3 +9,8 @@ snapshots/*.jpg
 snapshots/*.jpeg
 snapshots/*.png
 !snapshots/.gitkeep
+
+# Mosquitto runtime files
+mosquitto/data/
+mosquitto/log/
+

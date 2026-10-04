@@ -144,16 +144,34 @@ export MQTT_PASSWORD="secret"
 ./.venv/bin/python ha_mqtt.py
 ```
 
-#### Option B: Running with Docker / Docker Compose
-Run 24/7 as a background container:
+#### Option B: Running with Docker / Docker Compose (Includes MQTT Broker)
 
-1. Edit [docker-compose.yml](file:///Users/pratik/Developer/garage-camera/docker-compose.yml) with your MQTT broker IP and credentials.
-2. Start the container:
-   ```bash
-   docker compose up -d
-   ```
-3. View live logs:
-   ```bash
-   docker compose logs -f
-   ```
+The provided [docker-compose.yml](file:///Users/pratik/Developer/garage-camera/docker-compose.yml) now bundles both:
+1. **`mosquitto`**: The MQTT broker running on port `1883`.
+2. **`garage-camera-ha`**: The camera vision tracker that automatically connects to the broker and publishes discovery topics to Home Assistant.
+
+To run:
+
+```bash
+docker compose up -d
+```
+
+View live logs:
+```bash
+docker compose logs -f
+```
+
+#### Connecting Home Assistant to this Broker:
+In your Home Assistant dashboard:
+1. Go to **Settings** -> **Devices & Services** -> **Add Integration**.
+2. Search for **MQTT** and click configure.
+3. Enter:
+   - **Broker**: The IP address of this machine running Docker.
+   - **Port**: `1883`
+   - **Username / Password**: Leave blank (anonymous access is enabled by default in `mosquitto/config/mosquitto.conf`).
+4. Home Assistant will immediately discover:
+   - `cover.garage_door`
+   - `camera.garage_door_status_camera`
+   - `sensor.garage_door_confidence`
+
 

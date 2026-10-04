@@ -1,13 +1,29 @@
 services:
+  # Local Eclipse Mosquitto MQTT Broker
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: garage_mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/config:/mosquitto/config
+      - ./mosquitto/data:/mosquitto/data
+      - ./mosquitto/log:/mosquitto/log
+
+  # Garage Camera Tracker & Home Assistant Bridge
   garage-camera-ha:
     build: .
     container_name: garage_camera_ha
     restart: unless-stopped
+    depends_on:
+      - mosquitto
     environment:
-      - MQTT_BROKER=10.0.0.100       # Change to your Home Assistant / Mosquitto IP
+      # Connects directly to the internal mosquitto container service
+      - MQTT_BROKER=mosquitto
       - MQTT_PORT=1883
-      - MQTT_USER=homeassistant
-      - MQTT_PASSWORD=secret
+      - MQTT_USER=
+      - MQTT_PASSWORD=
       - SCRYPTED_WEBHOOK_URL=http://YOUR_SERVER_IP:11080/endpoint/@scrypted/webhook/public/34/YOUR_WEBHOOK_TOKEN
       - POLL_INTERVAL_IDLE=3.0
       - POLL_INTERVAL_MOVING=0.8
