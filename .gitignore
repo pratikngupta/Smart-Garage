@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+
+# Ignore generated test snapshots but keep folder
+snapshots/*.jpg
+snapshots/*.jpeg
+snapshots/*.png
+!snapshots/.gitkeep

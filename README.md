@@ -1,0 +1,159 @@
+# Garage Camera Snapshot Tool
+
+Python utility to capture snapshots from the Scrypted Webhook endpoint and save them locally.
+
+## Setup
+
+A virtual environment (`.venv`) has been created in this folder with all dependencies installed.
+
+If you ever need to recreate it:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Usage
+
+### 1. Basic snapshot (saves timestamped image to `snapshots/` folder)
+
+```bash
+./.venv/bin/python snapshot.py
+```
+*(Or activate the virtualenv first: `source .venv/bin/activate && python snapshot.py`)*
+
+### 2. Custom Output Folder
+
+```bash
+./.venv/bin/python snapshot.py -o /path/to/custom_folder
+```
+
+### 3. Custom Filename
+
+```bash
+./.venv/bin/python snapshot.py -f latest.jpg
+```
+
+### 4. Custom Webhook URL
+
+You can pass the URL as a CLI argument or via the `SCRYPTED_WEBHOOK_URL` environment variable:
+
+```bash
+./.venv/bin/python snapshot.py --url "https://YOUR_SERVER_IP:10443/endpoint/@scrypted/webhook/public/34/YOUR_WEBHOOK_TOKEN"
+```
+
+## CLI Options
+
+## Checking Garage Door Status & Height Tracking
+
+The script tracks the garage door's position as it moves up or down using the **CLOSED** marker on the door's bottom panel:
+
+| Height Position | Status | Open % |
+|---|---|---|
+| Bottom floor ($y \approx 1020$) | **CLOSED** | `0%` |
+| Rising along vertical track ($y \approx 1020 \to 420$) | **PARTIALLY_OPEN** | `1% - 94%` (proportional to height) |
+| Top ceiling track ($y \le 420$) or out of view | **OPEN** | `100%` |
+
+---
+
+### 1. Check Status and Percentage During Snapshot
+
+```bash
+# Capture snapshot and check door status + open percentage
+./.venv/bin/python snapshot.py --check
+
+# Capture snapshot, check status, and save an annotated visual image with ruler & progress bar
+./.venv/bin/python snapshot.py --check -a
+```
+
+### 2. Standalone Detection Script (`detector.py`)
+
+Check an existing image or fetch a single live frame:
+
+```bash
+# Check any saved snapshot
+./.venv/bin/python detector.py snapshots/snapshot_20261004_142457.jpg -a
+
+# Fetch a live frame from the camera and check
+./.venv/bin/python detector.py --live -a
+```
+
+### 3. Continuous Real-Time Tracking As the Door Moves (`--track`)
+
+To watch the door's movement in real-time as it goes up or down:
+
+```bash
+# Continuously track live camera feed (polls every 1.0s, press Ctrl+C to stop)
+./.venv/bin/python detector.py --track
+
+# Custom polling frequency and duration
+./.venv/bin/python detector.py --track --interval 0.5 --duration 20
+```
+
+Sample output:
+```text
+=================================================================
+       GARAGE DOOR REAL-TIME MOVEMENT TRACKER
+=================================================================
+[14:33:02] ● IDLE     | [-------------------------]   0% | Status: CLOSED         | Conf: 93%
+[14:33:04] ▲ OPENING  | [######-------------------]  26% | Status: PARTIALLY_OPEN | Conf: 91%
+[14:33:06] ▲ OPENING  | [##############-----------]  58% | Status: PARTIALLY_OPEN | Conf: 89%
+[14:33:08] ▲ OPENING  | [####################-----]  84% | Status: PARTIALLY_OPEN | Conf: 88%
+[14:33:10] ▲ OPENING  | [#########################] 100% | Status: OPEN           | Conf: 25%
+```
+
+### Exit Codes (For Automations / Home Assistant / Cron)
+- Exit code `0`: Garage door is **CLOSED** (0%)
+- Exit code `1`: Garage door is **OPEN** or **PARTIALLY OPEN** (>0%)
+- Exit code `2`: Network or file error
+
+---
+
+## Home Assistant Integration (MQTT Auto-Discovery)
+
+The bridge script [ha_mqtt.py](file:///Users/pratik/Developer/garage-camera/ha_mqtt.py) publishes standard MQTT Auto-Discovery topics so Home Assistant automatically creates the entities with **zero manual YAML configuration**.
+
+### Entities Created in Home Assistant:
+1. **`cover.garage_door`**:
+   - Device class: `garage`
+   - States: `closed`, `open`, `opening`, `closing`
+   - Position: `0%` (closed) to `100%` (fully open) with a slider!
+2. **`sensor.garage_door_confidence`**:
+   - Detection confidence percentage (`%`).
+3. **`camera.garage_door_status_camera`**:
+   - Live annotated camera frame showing the height ruler, door position line, and progress bar directly on your HA dashboard!
+
+---
+
+### Running the Home Assistant MQTT Bridge
+
+#### Option A: Running with Python
+```bash
+./.venv/bin/python ha_mqtt.py \
+  --broker 10.0.0.100 \
+  --user homeassistant \
+  --password secret
+```
+
+Or pass via environment variables (or create `.env` from [.env.example](file:///Users/pratik/Developer/garage-camera/.env.example)):
+```bash
+export MQTT_BROKER="10.0.0.100"
+export MQTT_USER="homeassistant"
+export MQTT_PASSWORD="secret"
+./.venv/bin/python ha_mqtt.py
+```
+
+#### Option B: Running with Docker / Docker Compose
+Run 24/7 as a background container:
+
+1. Edit [docker-compose.yml](file:///Users/pratik/Developer/garage-camera/docker-compose.yml) with your MQTT broker IP and credentials.
+2. Start the container:
+   ```bash
+   docker compose up -d
+   ```
+3. View live logs:
+   ```bash
+   docker compose logs -f
+   ```
+
