@@ -19,6 +19,9 @@ DEFAULT_WEBHOOK_URL = (
 )
 DEFAULT_OUTPUT_DIR = "snapshots"
 
+# Shared session for TCP connection reuse & faster polling
+_SESSION = requests.Session()
+
 
 def take_snapshot(
     base_url: str = DEFAULT_WEBHOOK_URL,
@@ -26,6 +29,7 @@ def take_snapshot(
     custom_filename: str | None = None,
     timeout: int = 15,
     verify_ssl: bool = False,
+    session: requests.Session | None = None,
 ) -> Path:
     """
     Calls the Scrypted webhook /takePicture action and saves the resulting image.
@@ -59,10 +63,10 @@ def take_snapshot(
         filename = f"snapshot_{timestamp}.jpg"
 
     target_file = out_path / filename
+    http = session or _SESSION
 
-    print(f"Requesting snapshot from: {url}")
     try:
-        response = requests.get(url, timeout=timeout, verify=verify_ssl)
+        response = http.get(url, timeout=timeout, verify=verify_ssl)
         response.raise_for_status()
     except requests.exceptions.RequestException as e:
         print(f"Error fetching snapshot from camera: {e}", file=sys.stderr)

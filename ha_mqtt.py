@@ -34,13 +34,15 @@ import requests
 
 from detector import detect_garage_status
 from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+from web_dashboard import GLOBAL_STATE, start_web_server
 
-# MQTT Configuration Defaults
+# MQTT & Web Configuration Defaults
 DEFAULT_MQTT_BROKER = os.environ.get("MQTT_BROKER", "localhost")
 DEFAULT_MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 DEFAULT_MQTT_USER = os.environ.get("MQTT_USER", "")
 DEFAULT_MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
 DEFAULT_DISCOVERY_PREFIX = os.environ.get("MQTT_DISCOVERY_PREFIX", "homeassistant")
+DEFAULT_WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
 
 # Optional Home Assistant REST API integration for button trigger
 DEFAULT_HA_URL = os.environ.get("HA_URL", "")  # e.g. "http://10.0.0.100:8123"
@@ -78,6 +80,8 @@ class HomeAssistantMQTTBridge:
         ha_url: str = DEFAULT_HA_URL,
         ha_token: str = DEFAULT_HA_TOKEN,
         trigger_button: str = DEFAULT_TRIGGER_BUTTON,
+        web_port: int = DEFAULT_WEB_PORT,
+        enable_web: bool = True,
     ):
         self.broker = broker
         self.port = port
@@ -89,6 +93,11 @@ class HomeAssistantMQTTBridge:
         self.ha_url = ha_url.rstrip("/") if ha_url else ""
         self.ha_token = ha_token
         self.trigger_button = trigger_button
+        self.web_port = web_port
+        self.enable_web = enable_web
+        self.web_server = None
+
+        GLOBAL_STATE.ha_configured = bool(self.ha_url and self.ha_token)
 
         self.client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
@@ -302,6 +311,12 @@ class HomeAssistantMQTTBridge:
         print(f"  Movement Polling Interval: {MOVING_INTERVAL}s", flush=True)
         print("  Press Ctrl+C to stop.\n", flush=True)
 
+        if self.enable_web:
+            try:
+                self.web_server = start_web_server(port=self.web_port, host="0.0.0.0", start_updater=False)
+            except Exception as e:
+                print(f"Warning: Failed to start web dashboard server on port {self.web_port}: {e}", file=sys.stderr)
+
         temp_annotated = Path("snapshots/ha_latest_annotated.jpg")
 
         try:
@@ -322,8 +337,8 @@ class HomeAssistantMQTTBridge:
 
                 res = detect_garage_status(
                     image_input=img_path,
-                    annotate=self.publish_camera,
-                    output_annotated_path=temp_annotated if self.publish_camera else None,
+                    annotate=self.publish_camera or self.enable_web,
+                    output_annotated_path=temp_annotated if (self.publish_camera or self.enable_web) else None,
                 )
 
                 pct = res["open_percent"]
@@ -379,14 +394,22 @@ class HomeAssistantMQTTBridge:
                 }
                 self.client.publish(ATTRIBUTES_TOPIC, json.dumps(attrs), qos=0, retain=True)
 
-                # Publish annotated camera frame if available
-                if self.publish_camera and temp_annotated.exists():
+                # Read annotated camera frame if available
+                img_bytes = None
+                if temp_annotated.exists():
                     try:
                         with open(temp_annotated, "rb") as f:
                             img_bytes = f.read()
-                        self.client.publish(IMAGE_TOPIC, payload=img_bytes, qos=0, retain=False)
                     except Exception as e:
-                        print(f"Error publishing camera frame: {e}", file=sys.stderr)
+                        print(f"Error reading camera frame: {e}", file=sys.stderr)
+
+                # Update Live Webview Dashboard
+                if self.enable_web:
+                    GLOBAL_STATE.update(res, motion=motion, jpeg_bytes=img_bytes)
+
+                # Publish to HA MQTT camera entity
+                if self.publish_camera and img_bytes:
+                    self.client.publish(IMAGE_TOPIC, payload=img_bytes, qos=0, retain=False)
 
                 # Console log
                 bar_len = 20
@@ -408,6 +431,11 @@ class HomeAssistantMQTTBridge:
 
     def stop(self):
         self.running = False
+        if hasattr(self, "web_server") and self.web_server:
+            try:
+                self.web_server.shutdown()
+            except Exception:
+                pass
         try:
             self.client.publish(AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True)
             self.client.loop_stop()
@@ -472,6 +500,17 @@ def main():
         action="store_true",
         help="Disable streaming annotated JPEG to HA camera entity",
     )
+    parser.add_argument(
+        "--web-port",
+        type=int,
+        default=DEFAULT_WEB_PORT,
+        help=f"Port for real-time web dashboard (default: {DEFAULT_WEB_PORT})",
+    )
+    parser.add_argument(
+        "--no-web",
+        action="store_true",
+        help="Disable embedded web dashboard",
+    )
 
     args = parser.parse_args()
 
@@ -482,6 +521,7 @@ def main():
     print(f"  Camera Webhook     : {args.url}", flush=True)
     print(f"  Discovery Prefix   : {args.discovery_prefix}", flush=True)
     print(f"  Publish Camera Feed: {not args.no_camera}", flush=True)
+    print(f"  Web Dashboard Port : {args.web_port if not args.no_web else 'Disabled'}", flush=True)
     if args.ha_url:
         print(f"  HA Control URL     : {args.ha_url}", flush=True)
         print(f"  HA Trigger Button  : {args.trigger_button}", flush=True)
@@ -498,6 +538,8 @@ def main():
         ha_url=args.ha_url,
         ha_token=args.ha_token,
         trigger_button=args.trigger_button,
+        web_port=args.web_port,
+        enable_web=not args.no_web,
     )
 
     bridge.connect()

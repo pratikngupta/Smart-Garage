@@ -20,8 +20,6 @@ import numpy as np
 
 # Path to the reference CLOSED tag template
 DEFAULT_TEMPLATE_PATH = Path(__file__).parent / "templates" / "closed_tag.png"
-# Secondary template for top window (used when bottom tag is blocked by a car/obstacle)
-DEFAULT_TOP_WINDOW_TEMPLATE_PATH = Path(__file__).parent / "templates" / "top_window.png"
 
 # Calibration constants for the garage door vertical travel (based on 2304x1296 camera feed)
 # When fully closed, the tag is at y ~ 1020
@@ -45,11 +43,29 @@ DOOR_FRAME_FLOOR = 1075
 # Match confidence threshold
 DEFAULT_THRESHOLD = 0.65
 
+# Shared CLAHE contrast normalizer and template cache to boost inference speed
+_CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+_TEMPLATE_CACHE: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+
+
+def get_cached_template(template_path: Union[str, Path]) -> Tuple[np.ndarray, np.ndarray]:
+    """Retrieves or loads and caches the template and its CLAHE-enhanced grayscale version."""
+    path_obj = Path(template_path).resolve()
+    key = str(path_obj)
+    if key not in _TEMPLATE_CACHE:
+        if not path_obj.exists():
+            raise FileNotFoundError(f"Template file not found: {path_obj}")
+        tpl_color = cv2.imread(key)
+        if tpl_color is None:
+            raise ValueError(f"Failed to read template image: {key}")
+        tpl_gray = _CLAHE.apply(cv2.cvtColor(tpl_color, cv2.COLOR_BGR2GRAY))
+        _TEMPLATE_CACHE[key] = (tpl_color, tpl_gray)
+    return _TEMPLATE_CACHE[key]
+
 
 def detect_garage_status(
     image_input: Union[str, Path, bytes, np.ndarray],
     template_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH,
-    top_window_template_path: Optional[Union[str, Path]] = DEFAULT_TOP_WINDOW_TEMPLATE_PATH,
     threshold: float = DEFAULT_THRESHOLD,
     annotate: bool = False,
     output_annotated_path: Optional[Union[str, Path]] = None,
@@ -61,7 +77,7 @@ def detect_garage_status(
     Args:
         image_input: File path, bytes, or numpy cv2 image.
         template_path: Path to the CLOSED tag template.
-        threshold: Confidence threshold for match.
+        threshold: Confidence threshold for match (default: 0.65).
         annotate: If True, draws visual detection box, progress bar & ruler.
         output_annotated_path: Path where annotated image should be saved.
 
@@ -72,6 +88,8 @@ def detect_garage_status(
             - is_closed: bool
             - is_open: bool
             - confidence: float
+            - inference_ms: float
+            - tag_detected: bool
             - y_pos: int or None
             - marker_box: (x, y, w, h) or None
             - annotated_path: str or None
@@ -91,14 +109,8 @@ def detect_garage_status(
     else:
         raise TypeError(f"Unsupported image input type: {type(image_input)}")
 
-    # 2. Load Template
-    template_file = Path(template_path)
-    if not template_file.exists():
-        raise FileNotFoundError(f"Template file not found: {template_file}")
-
-    tpl_color = cv2.imread(str(template_file))
-    if tpl_color is None:
-        raise ValueError(f"Failed to read template: {template_file}")
+    # 2. Load cached template
+    _, tpl_gray = get_cached_template(template_path)
 
     h_img, w_img = img_color.shape[:2]
 
@@ -119,11 +131,7 @@ def detect_garage_status(
     c_ymax = int(h_img * CORRIDOR_Y_MAX_RATIO)
 
     corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
-
-    # Apply CLAHE to adapt to different ambient lighting / nighttime IR
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    corridor_gray = clahe.apply(cv2.cvtColor(corridor_color, cv2.COLOR_BGR2GRAY))
-    tpl_gray = clahe.apply(cv2.cvtColor(tpl_color, cv2.COLOR_BGR2GRAY))
+    corridor_gray = _CLAHE.apply(cv2.cvtColor(corridor_color, cv2.COLOR_BGR2GRAY))
 
     th, tw = tpl_gray.shape[:2]
 
@@ -132,7 +140,7 @@ def detect_garage_status(
     best_loc: Optional[Tuple[int, int]] = None
     best_scale = 1.0
 
-    scales = np.linspace(0.85, 1.15, 7)
+    scales = (0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15)
     for s in scales:
         resized_w = int(tw * s * scale_x)
         resized_h = int(th * s * scale_y)
@@ -156,8 +164,6 @@ def detect_garage_status(
     tag_detected = best_score >= threshold
     marker_box = None
     detected_y = None
-    window_box = None
-    occluded_by_car = False
 
     if tag_detected and best_loc is not None:
         scaled_w = int(tw * best_scale * scale_x)
@@ -173,47 +179,19 @@ def detect_garage_status(
         raw_pct = (lift_distance / travel_px) * 100.0
         open_percent = int(round(np.clip(raw_pct, 0.0, 100.0)))
     else:
-        # Tag was not detected in the vertical corridor.
-        # Check secondary anchor (top window panel) in case bottom tag is occluded by a parked car
-        if top_window_template_path:
-            win_file = Path(top_window_template_path)
-            if win_file.exists():
-                win_tpl = cv2.imread(str(win_file), cv2.IMREAD_GRAYSCALE)
-                if win_tpl is not None:
-                    # Search window area x: 650..950, y: 400..600
-                    wx1 = int(650 * scale_x)
-                    wx2 = int(950 * scale_x)
-                    wy1 = int(400 * scale_y)
-                    wy2 = int(600 * scale_y)
-                    win_zone = clahe.apply(cv2.cvtColor(img_color[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY))
-                    res_win = cv2.matchTemplate(win_zone, win_tpl, cv2.TM_CCOEFF_NORMED)
-                    _, max_win_score, _, max_win_loc = cv2.minMaxLoc(res_win)
+        # Tag is not detected in the corridor -> Door is lifted and open
+        open_percent = 100
+        detected_y = None
 
-                    if max_win_score >= threshold:
-                        # Top window is verified in its resting closed position!
-                        occluded_by_car = True
-                        open_percent = 0
-                        detected_y = y_closed
-                        best_score = max_win_score
-                        window_box = (
-                            wx1 + max_win_loc[0],
-                            wy1 + max_win_loc[1],
-                            win_tpl.shape[1],
-                            win_tpl.shape[0],
-                        )
-
-        if not occluded_by_car:
-            # Neither bottom tag nor top window detected -> Door is fully open
-            open_percent = 100
-            detected_y = None
-
-    # Categorize status
+    # Categorize status with deadbands
     if open_percent <= 3:
         status = "CLOSED"
+        open_percent = 0
         is_closed = True
         is_open = False
     elif open_percent >= 95:
         status = "OPEN"
+        open_percent = 100
         is_closed = False
         is_open = True
     else:
@@ -226,27 +204,30 @@ def detect_garage_status(
     if annotate or output_annotated_path:
         annotated_img = img_color.copy()
 
-        # Choose theme color based on status
+        # Modern vibrant status colors (BGR)
         if status == "CLOSED":
-            theme_color = (0, 200, 0)  # Green
+            theme_color = (60, 210, 80)     # Emerald Green
+            status_text = "DOOR CLOSED"
         elif status == "OPEN":
-            theme_color = (0, 0, 230)  # Red
+            theme_color = (60, 70, 240)     # Bright Coral/Red
+            status_text = "DOOR OPEN"
         else:
-            theme_color = (0, 215, 255)  # Amber / Yellow
+            theme_color = (0, 190, 255)     # Amber / Yellow
+            status_text = f"DOOR {open_percent}%"
 
         # 5a. Draw vertical height ruler along the side track
         ruler_x = int(440 * scale_x)
-        cv2.line(annotated_img, (ruler_x, y_open), (ruler_x, y_closed), (240, 240, 240), 2)
+        cv2.line(annotated_img, (ruler_x, y_open), (ruler_x, y_closed), (220, 220, 220), 2)
         for pct_tick in [0, 25, 50, 75, 100]:
             tick_y = int(y_closed - (pct_tick / 100.0) * travel_px)
-            cv2.line(annotated_img, (ruler_x - 8, tick_y), (ruler_x + 8, tick_y), (240, 240, 240), 2)
+            cv2.line(annotated_img, (ruler_x - 8, tick_y), (ruler_x + 8, tick_y), (220, 220, 220), 2)
             cv2.putText(
                 annotated_img,
                 f"{pct_tick}%",
                 (ruler_x - 48, tick_y + 5),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.45,
-                (240, 240, 240),
+                (230, 230, 230),
                 1,
                 cv2.LINE_AA,
             )
@@ -257,11 +238,11 @@ def detect_garage_status(
         right_bound = int(DOOR_FRAME_RIGHT * scale_x)
         cv2.line(annotated_img, (left_bound, curr_y), (right_bound, curr_y), theme_color, 2, cv2.LINE_AA)
 
-        # 5c. Draw detected tag bounding box or top window fallback box
+        # 5c. Draw detected tag bounding box
         if marker_box is not None:
             mx, my, mw, mh = marker_box
             cv2.rectangle(annotated_img, (mx, my), (mx + mw, my + mh), theme_color, 2)
-            tag_label = f"DOOR {open_percent}% ({best_score*100:.0f}%)"
+            tag_label = f"TAG: {best_score*100:.0f}%"
             cv2.putText(
                 annotated_img,
                 tag_label,
@@ -272,57 +253,38 @@ def detect_garage_status(
                 2,
                 cv2.LINE_AA,
             )
-        elif window_box is not None:
-            wx, wy, ww, wh = window_box
-            cv2.rectangle(annotated_img, (wx, wy), (wx + ww, wy + wh), (0, 200, 0), 2)
-            cv2.putText(
-                annotated_img,
-                f"TOP WINDOW CONFIRMED ({best_score*100:.0f}%)",
-                (wx, max(wy - 8, 20)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (0, 200, 0),
-                2,
-                cv2.LINE_AA,
-            )
 
         # 5d. Status card overlay with graphical progress bar
         card_x, card_y = 20, 75
         card_w, card_h = 490, 100
         overlay = annotated_img.copy()
-        cv2.rectangle(overlay, (card_x, card_y), (card_x + card_w, card_y + card_h), (25, 25, 25), -1)
-        cv2.addWeighted(overlay, 0.8, annotated_img, 0.2, 0, annotated_img)
+        cv2.rectangle(overlay, (card_x, card_y), (card_x + card_w, card_y + card_h), (20, 24, 33), -1)
+        cv2.addWeighted(overlay, 0.85, annotated_img, 0.15, 0, annotated_img)
         cv2.rectangle(annotated_img, (card_x, card_y), (card_x + card_w, card_y + card_h), theme_color, 2)
 
         # Status & percentage title
-        display_status = f"DOOR: {status} ({open_percent}%)"
+        display_status = f"{status_text} ({open_percent}%)"
         cv2.putText(
             annotated_img,
             display_status,
             (card_x + 15, card_y + 38),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.9,
+            0.85,
             theme_color,
             2,
             cv2.LINE_AA,
         )
 
         # Confidence & inference time text
-        if tag_detected:
-            conf_str = f"Tag: {best_score*100:.0f}%"
-        elif occluded_by_car:
-            conf_str = f"Win: {best_score*100:.0f}% (Car Fallback)"
-        else:
-            conf_str = "Lifted"
-
+        conf_str = f"Tag: {best_score*100:.0f}%" if tag_detected else "Lifted"
         card_subtext = f"{conf_str} | {inference_ms:.0f}ms"
         cv2.putText(
             annotated_img,
             card_subtext,
-            (card_x + 270, card_y + 35),
+            (card_x + 285, card_y + 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
-            (200, 200, 200),
+            (210, 215, 225),
             1,
             cv2.LINE_AA,
         )
@@ -330,11 +292,11 @@ def detect_garage_status(
         # Visual progress bar
         bar_x, bar_y = card_x + 15, card_y + 55
         bar_w, bar_h = card_w - 30, 24
-        cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (50, 50, 50), -1)
+        cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (40, 45, 58), -1)
         fill_w = int(bar_w * (open_percent / 100.0))
         if fill_w > 0:
             cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), theme_color, -1)
-        cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (180, 180, 180), 1)
+        cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (160, 165, 180), 1)
 
         # Progress bar centered text
         bar_pct_text = f"{open_percent}% OPEN"
@@ -363,10 +325,8 @@ def detect_garage_status(
         "confidence": float(best_score),
         "inference_ms": inference_ms,
         "tag_detected": tag_detected,
-        "occluded_by_car": occluded_by_car if not tag_detected else False,
         "y_pos": detected_y,
         "marker_box": marker_box,
-        "window_box": window_box,
         "annotated_path": annotated_saved_path,
     }
 
@@ -404,14 +364,12 @@ def track_garage_door(
 
     try:
         while True:
-            # Check duration limit
             if duration and (time.time() - start_time) >= duration:
                 print(f"Completed tracking duration ({duration}s).")
                 break
 
             t_now = datetime.now().strftime("%H:%M:%S")
 
-            # Capture snapshot frame
             try:
                 img_path = take_snapshot(
                     base_url=url,
@@ -434,7 +392,6 @@ def track_garage_door(
             pct = res["open_percent"]
             status = res["status"]
 
-            # Determine motion direction
             if last_pct is None:
                 motion = "INITIAL"
             elif pct > last_pct + 1:
@@ -446,7 +403,6 @@ def track_garage_door(
 
             last_pct = pct
 
-            # Terminal ASCII progress bar
             bar_len = 25
             filled_len = int(bar_len * (pct / 100.0))
             bar = "#" * filled_len + "-" * (bar_len - filled_len)
@@ -539,7 +495,6 @@ def main():
 
     args = parser.parse_args()
 
-    # Continuous tracking mode
     if args.track:
         track_garage_door(
             interval=args.interval,
@@ -552,7 +507,6 @@ def main():
 
     image_path = args.image
 
-    # If --live is requested or no image is passed, capture a live frame
     if args.live or image_path is None:
         try:
             from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
@@ -603,7 +557,6 @@ def main():
         print(f"  Annotated image    : {result['annotated_path']}")
     print("=" * 45)
 
-    # Exit code: 0 if fully closed, 1 if open or partially open
     sys.exit(0 if result["is_closed"] else 1)
 
 

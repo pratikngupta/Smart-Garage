@@ -177,6 +177,35 @@ In your Home Assistant dashboard:
 
 ---
 
+## Modern Live Web Dashboard (`http://<ip>:8080`)
+
+A built-in glassmorphic web dashboard is served directly on port `8080` (or configured via `WEB_PORT`):
+
+- **Live 3D SVG Door Simulation**: Slats dynamically slide up and down with the actual garage door.
+- **Circular Precision Gauge**: Displays exact height percentage (0% to 100%).
+- **Live Camera Stream with Vision HUD**: View real-time annotated camera feed with detection boxes, vertical ruler, and metrics overlay.
+- **Hardware Benchmarks**: Real-time CV confidence, multi-scale template matching latency (ms), and vertical corridor tracking coordinates.
+- **Interactive Controls**: Trigger door operation and force instant camera scans.
+- **Live Event Feed**: Chronological log of recent door motion and status transitions.
+
+### Accessing the Web Dashboard:
+- **Locally**: Open `http://localhost:8080`
+- **From Docker / Homelab**: Open `http://<homelab-ip>:8080`
+- **In Home Assistant**: Add as a Lovelace Webpage Card (`http://<homelab-ip>:8080`)
+
+### REST API Endpoints:
+- `GET /api/status`: JSON telemetry (`status`, `open_percent`, `confidence`, `inference_ms`, `motion`, `events`)
+- `GET /api/snapshot`: Latest annotated camera frame JPEG
+- `POST /api/scan`: Force an immediate camera capture and vision inference
+- `POST /api/trigger`: Trigger garage door operation
+
+### Running Standalone Dashboard:
+```bash
+./.venv/bin/python web_dashboard.py --port 8080
+```
+
+---
+
 ## Integrating with your existing `cover.garage_door`
 
 If you have a relay or trigger button (like `button.garage_smart_garage_garage_door_trigger`) and want to replace unreliable binary sensors, see [homeassistant_template_cover.yaml](file:///Users/pratik/Developer/garage-camera/homeassistant_template_cover.yaml).

@@ -16,11 +16,15 @@ services:
     build: .
     container_name: garage_camera_ha
     restart: unless-stopped
+    ports:
+      - "8080:8080"
     tty: true
     depends_on:
       - mosquitto
     environment:
       - PYTHONUNBUFFERED=1
+      # Web Dashboard Port
+      - WEB_PORT=8080
       # Connects directly to the internal mosquitto container service
       - MQTT_BROKER=mosquitto
       - MQTT_PORT=1883
