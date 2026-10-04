@@ -22,10 +22,10 @@ import numpy as np
 DEFAULT_TEMPLATE_PATH = Path(__file__).parent / "templates" / "closed_tag.png"
 
 # Calibration constants for the garage door vertical travel (based on 2304x1296 camera feed)
-# When fully closed, the tag is at y ~ 1020
-# When fully open (reached the top ceiling curve), the bottom panel is at y ~ 420
-Y_TAG_CLOSED = 1020
-Y_TAG_OPEN = 420
+# When fully closed, the tag center is at y ~ 1038
+# When fully open (reached the top ceiling curve), the bottom panel is at y ~ 438
+Y_TAG_CLOSED = 1038
+Y_TAG_OPEN = 438
 VERTICAL_TRAVEL_PX = Y_TAG_CLOSED - Y_TAG_OPEN  # ~600 px
 
 # Vertical travel corridor where the tag travels as the door rises
@@ -61,6 +61,25 @@ def get_cached_template(template_path: Union[str, Path]) -> Tuple[np.ndarray, np
         tpl_gray = _CLAHE.apply(cv2.cvtColor(tpl_color, cv2.COLOR_BGR2GRAY))
         _TEMPLATE_CACHE[key] = (tpl_color, tpl_gray)
     return _TEMPLATE_CACHE[key]
+
+
+def get_template_bank(primary_template_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH) -> list:
+    """Loads all available illumination templates (Daylight, Dusk, Night) to ensure high confidence 24/7."""
+    bank = []
+    primary = Path(primary_template_path).resolve()
+    if primary.exists():
+        bank.append(get_cached_template(primary))
+
+    # Also check templates folder for lighting variations (tag_day.png, tag_dusk.png)
+    templates_dir = primary.parent
+    for variation_name in ["tag_day.png", "tag_dusk.png"]:
+        var_path = templates_dir / variation_name
+        if var_path.exists() and var_path != primary:
+            try:
+                bank.append(get_cached_template(var_path))
+            except Exception:
+                pass
+    return bank
 
 
 def detect_garage_status(
@@ -109,8 +128,8 @@ def detect_garage_status(
     else:
         raise TypeError(f"Unsupported image input type: {type(image_input)}")
 
-    # 2. Load cached template
-    _, tpl_gray = get_cached_template(template_path)
+    # 2. Load cached template bank (invariant to daytime sunlight vs evening shadows)
+    template_bank = get_template_bank(template_path)
 
     h_img, w_img = img_color.shape[:2]
 
@@ -133,30 +152,32 @@ def detect_garage_status(
     corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
     corridor_gray = _CLAHE.apply(cv2.cvtColor(corridor_color, cv2.COLOR_BGR2GRAY))
 
-    th, tw = tpl_gray.shape[:2]
-
-    # 4. Multi-scale template matching within vertical corridor
+    # 4. Multi-scale template matching across illumination bank within vertical corridor
     best_score = -1.0
     best_loc: Optional[Tuple[int, int]] = None
     best_scale = 1.0
+    best_template_shape = None
 
-    scales = (0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15)
-    for s in scales:
-        resized_w = int(tw * s * scale_x)
-        resized_h = int(th * s * scale_y)
-        if resized_h >= corridor_gray.shape[0] or resized_w >= corridor_gray.shape[1]:
-            continue
+    scales = (0.90, 0.95, 1.00, 1.05, 1.10)
+    for _, tpl_gray in template_bank:
+        th, tw = tpl_gray.shape[:2]
+        for s in scales:
+            resized_w = int(tw * s * scale_x)
+            resized_h = int(th * s * scale_y)
+            if resized_h >= corridor_gray.shape[0] or resized_w >= corridor_gray.shape[1]:
+                continue
 
-        resized_tpl = cv2.resize(
-            tpl_gray, (resized_w, resized_h), interpolation=cv2.INTER_AREA
-        )
-        res = cv2.matchTemplate(corridor_gray, resized_tpl, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            resized_tpl = cv2.resize(
+                tpl_gray, (resized_w, resized_h), interpolation=cv2.INTER_AREA
+            )
+            res = cv2.matchTemplate(corridor_gray, resized_tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
 
-        if max_val > best_score:
-            best_score = max_val
-            best_loc = max_loc
-            best_scale = s
+            if max_val > best_score:
+                best_score = max_val
+                best_loc = max_loc
+                best_scale = s
+                best_template_shape = (tw, th)
 
     # End inference timer
     inference_ms = round((time.perf_counter() - t_start) * 1000, 1)
@@ -165,7 +186,8 @@ def detect_garage_status(
     marker_box = None
     detected_y = None
 
-    if tag_detected and best_loc is not None:
+    if tag_detected and best_loc is not None and best_template_shape is not None:
+        tw, th = best_template_shape
         scaled_w = int(tw * best_scale * scale_x)
         scaled_h = int(th * best_scale * scale_y)
         global_x = c_xmin + best_loc[0]
