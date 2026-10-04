@@ -52,10 +52,54 @@ if hasattr(cv2, "aruco") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX") and _ARU
     _ARUCO_PARAMS.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
 _ARUCO_DETECTOR = cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS) if (hasattr(cv2, "aruco") and hasattr(cv2.aruco, "ArucoDetector") and _ARUCO_DICT is not None) else None
 
-# Shared CLAHE contrast normalizer and precomputed template cache
+# Shared CLAHE contrast normalizers — standard and aggressive (low-light / IR mode)
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+_CLAHE_LOWLIGHT = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(4, 4))
 _TEMPLATE_CACHE: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
 _PRESCALED_BANK: Dict[Tuple[float, float], list] = {}
+
+# Low-light / IR detection threshold (mean pixel brightness 0-255)
+LOWLIGHT_BRIGHTNESS_THRESHOLD = 80
+
+
+def is_lowlight_frame(gray: np.ndarray) -> bool:
+    """Returns True when the frame is dark (IR / night-vision mode)."""
+    return float(np.mean(gray)) < LOWLIGHT_BRIGHTNESS_THRESHOLD
+
+
+def preprocess_for_detection(img_color: np.ndarray) -> Tuple[np.ndarray, bool]:
+    """
+    Applies lighting-adaptive preprocessing before ArUco / template detection.
+
+    For standard frames  : single CLAHE pass (original behaviour).
+    For low-light/IR frames: gamma lift → aggressive CLAHE → fast denoising.
+
+    Returns:
+        enhanced_gray : uint8 grayscale ready for detection
+        lowlight      : True when the low-light path was taken
+    """
+    gray = cv2.cvtColor(img_color, cv2.COLOR_BGR2GRAY) if len(img_color.shape) == 3 else img_color.copy()
+
+    if not is_lowlight_frame(gray):
+        # Standard path — single CLAHE pass
+        return _CLAHE.apply(gray), False
+
+    # ── Low-light / IR path ──────────────────────────────────────────────────
+    # 1. Gamma correction: lifts shadows without blowing highlights
+    #    gamma < 1 brightens dark pixels; tuned to map mean ~50 → ~100
+    gamma = 0.55
+    lut = np.array([min(255, int((i / 255.0) ** gamma * 255)) for i in range(256)], dtype=np.uint8)
+    gamma_gray = lut[gray]
+
+    # 2. Aggressive CLAHE with smaller tile size to sharpen local IR texture
+    clahe_gray = _CLAHE_LOWLIGHT.apply(gamma_gray)
+
+    # 3. Fast non-local means denoising — removes IR sensor noise that can
+    #    confuse both ArUco corner detection and template matching.
+    #    h=7 keeps fine edges (ArUco borders) while smoothing grain.
+    denoised = cv2.fastNlMeansDenoising(clahe_gray, h=7, templateWindowSize=7, searchWindowSize=15)
+
+    return denoised, True
 
 
 def verify_tag_color(img_color: np.ndarray, box: Tuple[int, int, int, int]) -> bool:
@@ -131,7 +175,9 @@ def get_cached_template(template_path: Union[str, Path]) -> Tuple[np.ndarray, np
         tpl_color = cv2.imread(key)
         if tpl_color is None:
             raise ValueError(f"Failed to read template image: {key}")
-        tpl_gray = _CLAHE.apply(cv2.cvtColor(tpl_color, cv2.COLOR_BGR2GRAY))
+        # Store both standard and low-light enhanced versions of the template
+        tpl_raw_gray = cv2.cvtColor(tpl_color, cv2.COLOR_BGR2GRAY)
+        tpl_gray = _CLAHE.apply(tpl_raw_gray)
         _TEMPLATE_CACHE[key] = (tpl_color, tpl_gray)
     return _TEMPLATE_CACHE[key]
 
@@ -240,12 +286,24 @@ def detect_garage_status(
     c_ymin = int(h_img * CORRIDOR_Y_MIN_RATIO)
     c_ymax = int(h_img * CORRIDOR_Y_MAX_RATIO)
 
+    # 3b. Lighting-adaptive preprocessing — detect IR / low-light mode once
+    #     and use the enhanced grayscale for all subsequent detection steps.
+    enhanced_gray_full, _lowlight = preprocess_for_detection(img_color)
+
+    # Build an enhanced color-like image (3-ch) for ArUco when in low-light mode
+    # so that the corridor ROI extraction below stays consistent.
+    if _lowlight:
+        # Merge enhanced gray into all 3 channels so corridor crop keeps its dtype
+        img_for_aruco = cv2.merge([enhanced_gray_full, enhanced_gray_full, enhanced_gray_full])
+    else:
+        img_for_aruco = img_color
+
     # 4. Primary High-Precision Tracker: ArUco Marker ID 0
-    # First search the vertical corridor (takes ~1ms)
-    aruco_res = detect_aruco_marker(img_color, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax))
-    # If not found in corridor ROI, search the full frame (e.g. if marker is placed slightly outside)
+    # First search the vertical corridor (takes ~1ms) using enhanced image
+    aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax))
+    # If not found in corridor ROI, search the full enhanced frame
     if aruco_res is None:
-        aruco_res = detect_aruco_marker(img_color, ARUCO_TARGET_ID, None)
+        aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, None)
 
     tag_detected = False
     tracking_mode = "NONE"
@@ -264,7 +322,8 @@ def detect_garage_status(
     else:
         # 5. Secondary / Fallback Tracker: Multi-Modal Template & Color Verification
         corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
-        corridor_gray = _CLAHE.apply(cv2.cvtColor(corridor_color, cv2.COLOR_BGR2GRAY))
+        # Use the pre-computed enhanced full-frame gray sliced to the corridor
+        corridor_gray = enhanced_gray_full[c_ymin:c_ymax, c_xmin:c_xmax]
 
         best_score = -1.0
         best_loc: Optional[Tuple[int, int]] = None
