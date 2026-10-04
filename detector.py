@@ -156,6 +156,8 @@ def detect_garage_status(
     tag_detected = best_score >= threshold
     marker_box = None
     detected_y = None
+    window_box = None
+    occluded_by_car = False
 
     if tag_detected and best_loc is not None:
         scaled_w = int(tw * best_scale * scale_x)
@@ -173,8 +175,6 @@ def detect_garage_status(
     else:
         # Tag was not detected in the vertical corridor.
         # Check secondary anchor (top window panel) in case bottom tag is occluded by a parked car
-        occluded_by_car = False
-        window_box = None
         if top_window_template_path:
             win_file = Path(top_window_template_path)
             if win_file.exists():
