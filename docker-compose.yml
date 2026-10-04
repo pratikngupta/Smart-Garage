@@ -27,5 +27,9 @@ services:
       - SCRYPTED_WEBHOOK_URL=http://YOUR_SERVER_IP:11080/endpoint/@scrypted/webhook/public/34/YOUR_WEBHOOK_TOKEN
       - POLL_INTERVAL_IDLE=3.0
       - POLL_INTERVAL_MOVING=0.8
+      # Optional: Provide HA URL and Token if you want the MQTT cover's buttons to press your trigger button
+      # - HA_URL=http://10.0.0.100:8123
+      # - HA_TOKEN=your_long_lived_access_token_here
+      # - HA_TRIGGER_BUTTON=button.garage_smart_garage_garage_door_trigger
     volumes:
       - ./snapshots:/app/snapshots

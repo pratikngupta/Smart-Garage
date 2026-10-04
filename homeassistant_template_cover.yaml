@@ -1,0 +1,47 @@
+# Home Assistant Template Cover Configuration
+# Place this inside your Home Assistant configuration.yaml (under 'template:')
+# or in your packages / templates folder.
+#
+# This completely replaces the unreliable physical binary sensors with
+# the OpenCV Camera Vision tracker (0-100% real-time position + visual states).
+
+template:
+  - cover:
+      - name: "Garage Door"
+        device_class: garage
+        unique_id: smart_garage_template_cover_primary
+
+        # 1. Real-time state from Camera Vision (closed, open, opening, closing)
+        state: >-
+          {{ states('cover.garage_camera_vision') | default('closed') }}
+
+        # 2. Exact 0% - 100% position slider from Camera Vision
+        position: >-
+          {{ states('sensor.garage_camera_door_position') | int(0) }}
+
+        # 3. Open action: triggers button if door is not already open
+        open_cover:
+          - condition: template
+            value_template: >-
+              {{ (states('sensor.garage_camera_door_position') | int(0)) < 90 }}
+          - action: button.press
+            target:
+              entity_id: button.garage_smart_garage_garage_door_trigger
+              
+        # 4. Close action: triggers button if door is not already closed
+        close_cover:
+          - condition: template
+            value_template: >-
+              {{ (states('sensor.garage_camera_door_position') | int(0)) > 10 }}
+          - action: button.press
+            target:
+              entity_id: button.garage_smart_garage_garage_door_trigger
+
+        # 5. Stop action: triggers button if door is currently in motion
+        stop_cover:
+          - condition: template
+            value_template: >-
+              {{ is_state('cover.garage_camera_vision', 'opening') or is_state('cover.garage_camera_vision', 'closing') }}
+          - action: button.press
+            target:
+              entity_id: button.garage_smart_garage_garage_door_trigger

@@ -170,8 +170,17 @@ In your Home Assistant dashboard:
    - **Port**: `1883`
    - **Username / Password**: Leave blank (anonymous access is enabled by default in `mosquitto/config/mosquitto.conf`).
 4. Home Assistant will immediately discover:
-   - `cover.garage_door`
-   - `camera.garage_door_status_camera`
-   - `sensor.garage_door_confidence`
+   - `cover.garage_camera_vision`
+   - `sensor.garage_camera_door_position` (0% to 100%)
+   - `sensor.garage_camera_detection_confidence`
+   - `camera.garage_camera_status_camera`
+
+---
+
+## Integrating with your existing `cover.garage_door`
+
+If you have a relay or trigger button (like `button.garage_smart_garage_garage_door_trigger`) and want to replace unreliable binary sensors, see [homeassistant_template_cover.yaml](file:///Users/pratik/Developer/garage-camera/homeassistant_template_cover.yaml).
+
+Simply paste the YAML into your `configuration.yaml`. It links your physical button to the OpenCV camera vision states with a native 0-100% position slider!
 
 

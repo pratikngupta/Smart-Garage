@@ -3,9 +3,13 @@
 Home Assistant MQTT Integration for Garage Camera Door Tracker
 
 Publishes auto-discovery topics and live status to Home Assistant:
-- cover.garage_door (device_class: garage, position 0-100%, states: closed/open/opening/closing)
-- sensor.garage_door_detection_confidence
-- camera.garage_door_annotated (live visual image with overlay)
+- cover.garage_camera_vision (device_class: garage, position 0-100%, states: closed/open/opening/closing)
+- sensor.garage_camera_door_position (0% to 100%)
+- sensor.garage_camera_detection_confidence
+- camera.garage_camera_annotated (live visual image with overlay)
+
+Optionally handles OPEN / CLOSE / STOP commands by triggering the garage door
+button in Home Assistant via REST API or MQTT.
 """
 
 import argparse
@@ -20,6 +24,7 @@ from typing import Any, Dict, Optional
 
 import cv2
 import paho.mqtt.client as mqtt
+import requests
 
 from detector import detect_garage_status
 from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
@@ -31,11 +36,19 @@ DEFAULT_MQTT_USER = os.environ.get("MQTT_USER", "")
 DEFAULT_MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
 DEFAULT_DISCOVERY_PREFIX = os.environ.get("MQTT_DISCOVERY_PREFIX", "homeassistant")
 
+# Optional Home Assistant REST API integration for button trigger
+DEFAULT_HA_URL = os.environ.get("HA_URL", "")  # e.g. "http://10.0.0.100:8123"
+DEFAULT_HA_TOKEN = os.environ.get("HA_TOKEN", "")  # Long-Lived Access Token
+DEFAULT_TRIGGER_BUTTON = os.environ.get(
+    "HA_TRIGGER_BUTTON", "button.garage_smart_garage_garage_door_trigger"
+)
+
 # Topic Base
 BASE_TOPIC = "garage_camera"
 AVAILABILITY_TOPIC = f"{BASE_TOPIC}/status"
 STATE_TOPIC = f"{BASE_TOPIC}/door/state"
 POSITION_TOPIC = f"{BASE_TOPIC}/door/position"
+COMMAND_TOPIC = f"{BASE_TOPIC}/door/set"
 ATTRIBUTES_TOPIC = f"{BASE_TOPIC}/door/attributes"
 CONFIDENCE_TOPIC = f"{BASE_TOPIC}/door/confidence"
 IMAGE_TOPIC = f"{BASE_TOPIC}/annotated/image"
@@ -55,6 +68,9 @@ class HomeAssistantMQTTBridge:
         webhook_url: str = DEFAULT_WEBHOOK_URL,
         discovery_prefix: str = DEFAULT_DISCOVERY_PREFIX,
         publish_camera: bool = True,
+        ha_url: str = DEFAULT_HA_URL,
+        ha_token: str = DEFAULT_HA_TOKEN,
+        trigger_button: str = DEFAULT_TRIGGER_BUTTON,
     ):
         self.broker = broker
         self.port = port
@@ -63,6 +79,9 @@ class HomeAssistantMQTTBridge:
         self.webhook_url = webhook_url
         self.discovery_prefix = discovery_prefix
         self.publish_camera = publish_camera
+        self.ha_url = ha_url.rstrip("/") if ha_url else ""
+        self.ha_token = ha_token
+        self.trigger_button = trigger_button
 
         self.client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
@@ -71,22 +90,75 @@ class HomeAssistantMQTTBridge:
         if self.username:
             self.client.username_pw_set(self.username, self.password)
 
-        # Set LWT (Last Will and Testament) so HA marks entity offline if service crashes
+        # Set callbacks
+        self.client.on_connect = self._on_connect
+        self.client.on_message = self._on_message
+
+        # Set LWT so HA marks entity offline if service terminates
         self.client.will_set(AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True)
 
         self.running = False
         self.last_pct: Optional[int] = None
+        self.current_state = "closed"
+        self.current_pct = 0
         self.stationary_count = 0
+
+    def _on_connect(self, client, userdata, flags, rc, properties=None):
+        print(f"Connected to MQTT broker (rc: {rc})")
+        # Subscribe to command topic to receive OPEN / CLOSE / STOP from HA
+        client.subscribe(COMMAND_TOPIC, qos=1)
+        client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
+        self.publish_discovery()
+
+    def _on_message(self, client, userdata, msg):
+        """Handles incoming command payloads from Home Assistant."""
+        try:
+            payload = msg.payload.decode("utf-8").strip().upper()
+            print(f"Received command from HA: '{payload}' (current door state: {self.current_state}, {self.current_pct}%)")
+
+            if payload == "OPEN":
+                if self.current_pct < 90:
+                    self.trigger_garage_button()
+                else:
+                    print("Door is already open/opening; ignoring OPEN command.")
+            elif payload == "CLOSE":
+                if self.current_pct > 10:
+                    self.trigger_garage_button()
+                else:
+                    print("Door is already closed/closing; ignoring CLOSE command.")
+            elif payload == "STOP":
+                if self.current_state in ["opening", "closing"]:
+                    self.trigger_garage_button()
+        except Exception as e:
+            print(f"Error processing command {msg.payload}: {e}", file=sys.stderr)
+
+    def trigger_garage_button(self):
+        """Triggers the garage door button in Home Assistant if configured."""
+        if not self.ha_url or not self.ha_token:
+            print("HA_URL and HA_TOKEN not configured; relying on HA Template Cover or Automation to trigger button.")
+            return
+
+        api_url = f"{self.ha_url}/api/services/button/press"
+        headers = {
+            "Authorization": f"Bearer {self.ha_token}",
+            "Content-Type": "application/json",
+        }
+        data = {"entity_id": self.trigger_button}
+
+        try:
+            print(f"Pressing button {self.trigger_button} via Home Assistant API...")
+            resp = requests.post(api_url, headers=headers, json=data, timeout=5)
+            if resp.status_code == 200:
+                print("Button pressed successfully.")
+            else:
+                print(f"HA API responded with HTTP {resp.status_code}: {resp.text}", file=sys.stderr)
+        except Exception as err:
+            print(f"Failed to call HA button press API: {err}", file=sys.stderr)
 
     def connect(self):
         print(f"Connecting to MQTT broker at {self.broker}:{self.port}...")
         self.client.connect(self.broker, self.port, keepalive=60)
         self.client.loop_start()
-
-        # Mark available
-        self.client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
-        print("Connected! Publishing Home Assistant auto-discovery configs...")
-        self.publish_discovery()
 
     def publish_discovery(self):
         """Publishes Home Assistant MQTT Discovery payloads for Cover, Sensor & Camera."""
@@ -98,7 +170,7 @@ class HomeAssistantMQTTBridge:
             "sw_version": "1.0.0",
         }
 
-        # 1. Cover Entity (Camera Vision) -> cover.garage_camera_vision
+        # 1. Cover Entity -> cover.garage_camera_vision
         cover_config = {
             "name": "Garage Camera Vision",
             "unique_id": "garage_camera_vision_door",
@@ -106,6 +178,10 @@ class HomeAssistantMQTTBridge:
             "device_class": "garage",
             "state_topic": STATE_TOPIC,
             "position_topic": POSITION_TOPIC,
+            "command_topic": COMMAND_TOPIC,
+            "payload_open": "OPEN",
+            "payload_close": "CLOSE",
+            "payload_stop": "STOP",
             "json_attributes_topic": ATTRIBUTES_TOPIC,
             "availability_topic": AVAILABILITY_TOPIC,
             "payload_available": "online",
@@ -125,7 +201,7 @@ class HomeAssistantMQTTBridge:
             retain=True,
         )
 
-        # 2. Position Sensor -> sensor.garage_camera_position
+        # 2. Position Sensor -> sensor.garage_camera_door_position
         pos_sensor_config = {
             "name": "Garage Camera Door Position",
             "unique_id": "garage_camera_door_position",
@@ -163,7 +239,7 @@ class HomeAssistantMQTTBridge:
             retain=True,
         )
 
-        # 3. Camera Entity (Annotated Feed)
+        # 4. Camera Entity (Annotated Feed)
         if self.publish_camera:
             camera_config = {
                 "name": "Garage Door Status Camera",
@@ -214,8 +290,9 @@ class HomeAssistantMQTTBridge:
 
                 pct = res["open_percent"]
                 conf = res["confidence"] * 100
+                self.current_pct = pct
 
-                # Determine dynamic motion state
+                # Determine dynamic motion state with jitter deadband
                 if self.last_pct is None:
                     motion = "stationary"
                     if pct <= 3:
@@ -225,11 +302,12 @@ class HomeAssistantMQTTBridge:
                     else:
                         ha_state = "open"
                 else:
-                    if pct > self.last_pct + 1:
+                    diff = pct - self.last_pct
+                    if diff > 1:
                         motion = "opening"
                         ha_state = "opening"
                         self.stationary_count = 0
-                    elif pct < self.last_pct - 1:
+                    elif diff < -1:
                         motion = "closing"
                         ha_state = "closing"
                         self.stationary_count = 0
@@ -242,6 +320,7 @@ class HomeAssistantMQTTBridge:
                             ha_state = "open"
 
                 self.last_pct = pct
+                self.current_state = ha_state
 
                 # Publish states to MQTT
                 self.client.publish(STATE_TOPIC, payload=ha_state, qos=0, retain=True)
@@ -268,7 +347,7 @@ class HomeAssistantMQTTBridge:
                     except Exception as e:
                         print(f"Error publishing camera frame: {e}", file=sys.stderr)
 
-                # Log
+                # Console log
                 bar_len = 20
                 filled = int(bar_len * (pct / 100.0))
                 bar = "#" * filled + "-" * (bar_len - filled)
@@ -276,7 +355,7 @@ class HomeAssistantMQTTBridge:
                     f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Conf: {conf:.0f}%"
                 )
 
-                # Dynamic sleep: poll faster when opening/closing, slower when idle
+                # Dynamic sleep: fast polling while moving, idle polling when stopped
                 sleep_time = MOVING_INTERVAL if motion != "stationary" or self.stationary_count < 3 else IDLE_INTERVAL
                 time.sleep(sleep_time)
 
@@ -332,6 +411,21 @@ def main():
         help=f"HA discovery prefix (default: {DEFAULT_DISCOVERY_PREFIX})",
     )
     parser.add_argument(
+        "--ha-url",
+        default=DEFAULT_HA_URL,
+        help="Home Assistant URL (e.g. http://10.0.0.100:8123) for button triggers",
+    )
+    parser.add_argument(
+        "--ha-token",
+        default=DEFAULT_HA_TOKEN,
+        help="Home Assistant Long-Lived Access Token for button triggers",
+    )
+    parser.add_argument(
+        "--trigger-button",
+        default=DEFAULT_TRIGGER_BUTTON,
+        help=f"HA button entity to press (default: {DEFAULT_TRIGGER_BUTTON})",
+    )
+    parser.add_argument(
         "--no-camera",
         action="store_true",
         help="Disable streaming annotated JPEG to HA camera entity",
@@ -347,6 +441,9 @@ def main():
         webhook_url=args.url,
         discovery_prefix=args.discovery_prefix,
         publish_camera=not args.no_camera,
+        ha_url=args.ha_url,
+        ha_token=args.ha_token,
+        trigger_button=args.trigger_button,
     )
 
     bridge.connect()
