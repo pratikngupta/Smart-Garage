@@ -22,6 +22,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+# Ensure standard output and error are flushed immediately to Docker logs
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
+
 import cv2
 import paho.mqtt.client as mqtt
 import requests
@@ -155,10 +161,21 @@ class HomeAssistantMQTTBridge:
         except Exception as err:
             print(f"Failed to call HA button press API: {err}", file=sys.stderr)
 
-    def connect(self):
-        print(f"Connecting to MQTT broker at {self.broker}:{self.port}...")
-        self.client.connect(self.broker, self.port, keepalive=60)
-        self.client.loop_start()
+    def connect(self, max_retries: int = 30, retry_delay: float = 2.0):
+        print(f"Connecting to MQTT broker at {self.broker}:{self.port}...", flush=True)
+        for attempt in range(1, max_retries + 1):
+            try:
+                self.client.connect(self.broker, self.port, keepalive=60)
+                self.client.loop_start()
+                print("MQTT connection initiated.", flush=True)
+                return
+            except (ConnectionRefusedError, OSError) as err:
+                print(
+                    f"[{attempt}/{max_retries}] MQTT broker ({self.broker}:{self.port}) not ready yet: {err}. Retrying in {retry_delay}s...",
+                    flush=True,
+                )
+                time.sleep(retry_delay)
+        raise RuntimeError(f"Could not connect to MQTT broker at {self.broker}:{self.port} after {max_retries} attempts.")
 
     def publish_discovery(self):
         """Publishes Home Assistant MQTT Discovery payloads for Cover, Sensor & Camera."""
@@ -255,14 +272,14 @@ class HomeAssistantMQTTBridge:
                 retain=True,
             )
 
-        print("Home Assistant MQTT discovery published.")
+        print("Home Assistant MQTT discovery published.", flush=True)
 
     def run(self):
         self.running = True
-        print("\nStarting door tracking loop for Home Assistant...")
-        print(f"  Idle Polling Interval   : {IDLE_INTERVAL}s")
-        print(f"  Movement Polling Interval: {MOVING_INTERVAL}s")
-        print("  Press Ctrl+C to stop.\n")
+        print("\nStarting door tracking loop for Home Assistant...", flush=True)
+        print(f"  Idle Polling Interval    : {IDLE_INTERVAL}s", flush=True)
+        print(f"  Movement Polling Interval: {MOVING_INTERVAL}s", flush=True)
+        print("  Press Ctrl+C to stop.\n", flush=True)
 
         temp_annotated = Path("snapshots/ha_latest_annotated.jpg")
 
@@ -352,7 +369,8 @@ class HomeAssistantMQTTBridge:
                 filled = int(bar_len * (pct / 100.0))
                 bar = "#" * filled + "-" * (bar_len - filled)
                 print(
-                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Conf: {conf:.0f}%"
+                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Conf: {conf:.0f}%",
+                    flush=True,
                 )
 
                 # Dynamic sleep: fast polling while moving, idle polling when stopped
@@ -432,6 +450,18 @@ def main():
     )
 
     args = parser.parse_args()
+
+    print("\n" + "=" * 60, flush=True)
+    print("   GARAGE CAMERA VISION TRACKER - HOME ASSISTANT BRIDGE", flush=True)
+    print("=" * 60, flush=True)
+    print(f"  MQTT Broker        : {args.broker}:{args.port}", flush=True)
+    print(f"  Camera Webhook     : {args.url}", flush=True)
+    print(f"  Discovery Prefix   : {args.discovery_prefix}", flush=True)
+    print(f"  Publish Camera Feed: {not args.no_camera}", flush=True)
+    if args.ha_url:
+        print(f"  HA Control URL     : {args.ha_url}", flush=True)
+        print(f"  HA Trigger Button  : {args.trigger_button}", flush=True)
+    print("=" * 60 + "\n", flush=True)
 
     bridge = HomeAssistantMQTTBridge(
         broker=args.broker,
