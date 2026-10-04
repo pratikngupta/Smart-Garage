@@ -20,6 +20,8 @@ import numpy as np
 
 # Path to the reference CLOSED tag template
 DEFAULT_TEMPLATE_PATH = Path(__file__).parent / "templates" / "closed_tag.png"
+# Secondary template for top window (used when bottom tag is blocked by a car/obstacle)
+DEFAULT_TOP_WINDOW_TEMPLATE_PATH = Path(__file__).parent / "templates" / "top_window.png"
 
 # Calibration constants for the garage door vertical travel (based on 2304x1296 camera feed)
 # When fully closed, the tag is at y ~ 1020
@@ -47,6 +49,7 @@ DEFAULT_THRESHOLD = 0.65
 def detect_garage_status(
     image_input: Union[str, Path, bytes, np.ndarray],
     template_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH,
+    top_window_template_path: Optional[Union[str, Path]] = DEFAULT_TOP_WINDOW_TEMPLATE_PATH,
     threshold: float = DEFAULT_THRESHOLD,
     annotate: bool = False,
     output_annotated_path: Optional[Union[str, Path]] = None,
@@ -169,10 +172,40 @@ def detect_garage_status(
         open_percent = int(round(np.clip(raw_pct, 0.0, 100.0)))
     else:
         # Tag was not detected in the vertical corridor.
-        # This occurs when door has fully raised past the top curve into horizontal ceiling tracks
-        # or door is open.
-        open_percent = 100
-        detected_y = None
+        # Check secondary anchor (top window panel) in case bottom tag is occluded by a parked car
+        occluded_by_car = False
+        window_box = None
+        if top_window_template_path:
+            win_file = Path(top_window_template_path)
+            if win_file.exists():
+                win_tpl = cv2.imread(str(win_file), cv2.IMREAD_GRAYSCALE)
+                if win_tpl is not None:
+                    # Search window area x: 650..950, y: 400..600
+                    wx1 = int(650 * scale_x)
+                    wx2 = int(950 * scale_x)
+                    wy1 = int(400 * scale_y)
+                    wy2 = int(600 * scale_y)
+                    win_zone = clahe.apply(cv2.cvtColor(img_color[wy1:wy2, wx1:wx2], cv2.COLOR_BGR2GRAY))
+                    res_win = cv2.matchTemplate(win_zone, win_tpl, cv2.TM_CCOEFF_NORMED)
+                    _, max_win_score, _, max_win_loc = cv2.minMaxLoc(res_win)
+
+                    if max_win_score >= threshold:
+                        # Top window is verified in its resting closed position!
+                        occluded_by_car = True
+                        open_percent = 0
+                        detected_y = y_closed
+                        best_score = max_win_score
+                        window_box = (
+                            wx1 + max_win_loc[0],
+                            wy1 + max_win_loc[1],
+                            win_tpl.shape[1],
+                            win_tpl.shape[0],
+                        )
+
+        if not occluded_by_car:
+            # Neither bottom tag nor top window detected -> Door is fully open
+            open_percent = 100
+            detected_y = None
 
     # Categorize status
     if open_percent <= 3:
@@ -224,7 +257,7 @@ def detect_garage_status(
         right_bound = int(DOOR_FRAME_RIGHT * scale_x)
         cv2.line(annotated_img, (left_bound, curr_y), (right_bound, curr_y), theme_color, 2, cv2.LINE_AA)
 
-        # 5c. Draw detected tag bounding box
+        # 5c. Draw detected tag bounding box or top window fallback box
         if marker_box is not None:
             mx, my, mw, mh = marker_box
             cv2.rectangle(annotated_img, (mx, my), (mx + mw, my + mh), theme_color, 2)
@@ -236,6 +269,19 @@ def detect_garage_status(
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.55,
                 theme_color,
+                2,
+                cv2.LINE_AA,
+            )
+        elif window_box is not None:
+            wx, wy, ww, wh = window_box
+            cv2.rectangle(annotated_img, (wx, wy), (wx + ww, wy + wh), (0, 200, 0), 2)
+            cv2.putText(
+                annotated_img,
+                f"TOP WINDOW CONFIRMED ({best_score*100:.0f}%)",
+                (wx, max(wy - 8, 20)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 200, 0),
                 2,
                 cv2.LINE_AA,
             )
@@ -262,14 +308,20 @@ def detect_garage_status(
         )
 
         # Confidence & inference time text
-        conf_str = f"Match: {best_score*100:.0f}%" if tag_detected else "Lifted"
+        if tag_detected:
+            conf_str = f"Tag: {best_score*100:.0f}%"
+        elif occluded_by_car:
+            conf_str = f"Win: {best_score*100:.0f}% (Car Fallback)"
+        else:
+            conf_str = "Lifted"
+
         card_subtext = f"{conf_str} | {inference_ms:.0f}ms"
         cv2.putText(
             annotated_img,
             card_subtext,
-            (card_x + 310, card_y + 35),
+            (card_x + 270, card_y + 35),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
+            0.48,
             (200, 200, 200),
             1,
             cv2.LINE_AA,
@@ -311,8 +363,10 @@ def detect_garage_status(
         "confidence": float(best_score),
         "inference_ms": inference_ms,
         "tag_detected": tag_detected,
+        "occluded_by_car": occluded_by_car if not tag_detected else False,
         "y_pos": detected_y,
         "marker_box": marker_box,
+        "window_box": window_box,
         "annotated_path": annotated_saved_path,
     }
 
