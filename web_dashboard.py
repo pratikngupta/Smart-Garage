@@ -25,7 +25,8 @@ from urllib.parse import parse_qs, urlparse
 import cv2
 import numpy as np
 
-from detector import detect_garage_status
+from detector import detect_garage_status, DetectionSmoother
+
 from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
 DEFAULT_PORT = int(os.environ.get("WEB_PORT", "8080"))
@@ -152,6 +153,8 @@ class DashboardState:
 
 
 GLOBAL_STATE = DashboardState()
+# Shared temporal smoother — prevents single-frame flicker to OPEN=100%
+_SMOOTHER = DetectionSmoother(miss_threshold=4)
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -1232,7 +1235,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # Force immediate scan
             try:
                 img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
-                res = detect_garage_status(
+                res = _SMOOTHER.run(
                     img_path,
                     annotate=True,
                     output_annotated_path="snapshots/ha_latest_annotated.jpg",
@@ -1311,7 +1314,7 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
                 custom_filename="ha_live.jpg",
                 timeout=5,
             )
-            res = detect_garage_status(
+            res = _SMOOTHER.run(
                 img_path,
                 annotate=True,
                 output_annotated_path=temp_annotated,
@@ -1328,6 +1331,7 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
             img_bytes = temp_annotated.read_bytes() if temp_annotated.exists() else None
             GLOBAL_STATE.update(res, motion=motion, jpeg_bytes=img_bytes)
         except Exception as e:
+            _SMOOTHER.reset()  # camera gap — don't hold stale state
             sample = Path("snapshots/snapshot_20261004_141957.jpg")
             if sample.exists():
                 try:

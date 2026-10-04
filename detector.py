@@ -47,10 +47,26 @@ DEFAULT_THRESHOLD = 0.55
 ARUCO_DICT_ID = cv2.aruco.DICT_4X4_50 if hasattr(cv2, "aruco") else None
 ARUCO_TARGET_ID = 0
 _ARUCO_DICT = cv2.aruco.getPredefinedDictionary(ARUCO_DICT_ID) if (hasattr(cv2, "aruco") and ARUCO_DICT_ID is not None) else None
+
+# Standard-light ArUco detector
 _ARUCO_PARAMS = cv2.aruco.DetectorParameters() if hasattr(cv2, "aruco") else None
 if hasattr(cv2, "aruco") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX") and _ARUCO_PARAMS is not None:
     _ARUCO_PARAMS.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
 _ARUCO_DETECTOR = cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS) if (hasattr(cv2, "aruco") and hasattr(cv2.aruco, "ArucoDetector") and _ARUCO_DICT is not None) else None
+
+# Low-light / IR ArUco detector — relaxed thresholds so dark, grainy frames
+# don't cause the marker to go undetected.
+_ARUCO_PARAMS_LOWLIGHT = cv2.aruco.DetectorParameters() if hasattr(cv2, "aruco") else None
+if hasattr(cv2, "aruco") and _ARUCO_PARAMS_LOWLIGHT is not None:
+    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshWinSizeMin = 3
+    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshWinSizeMax = 73   # larger sweep for dark texture
+    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshWinSizeStep = 10
+    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshConstant = 5      # lower constant → catches dim edges
+    _ARUCO_PARAMS_LOWLIGHT.minMarkerPerimeterRate = 0.01   # detect physically smaller/farther marker
+    _ARUCO_PARAMS_LOWLIGHT.errorCorrectionRate = 0.9       # more lenient bit error correction
+    if hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
+        _ARUCO_PARAMS_LOWLIGHT.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+_ARUCO_DETECTOR_LOWLIGHT = cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS_LOWLIGHT) if (hasattr(cv2, "aruco") and hasattr(cv2.aruco, "ArucoDetector") and _ARUCO_DICT is not None and _ARUCO_PARAMS_LOWLIGHT is not None) else None
 
 # Shared CLAHE contrast normalizers — standard and aggressive (low-light / IR mode)
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
@@ -60,6 +76,13 @@ _PRESCALED_BANK: Dict[Tuple[float, float], list] = {}
 
 # Low-light / IR detection threshold (mean pixel brightness 0-255)
 LOWLIGHT_BRIGHTNESS_THRESHOLD = 80
+
+# Pre-computed gamma LUT for IR brightening (gamma=0.55).
+# Built once at import time — avoids a 256-iteration Python loop every frame.
+_GAMMA = 0.55
+_GAMMA_LUT: np.ndarray = np.array(
+    [min(255, int((i / 255.0) ** _GAMMA * 255)) for i in range(256)], dtype=np.uint8
+)
 
 
 def is_lowlight_frame(gray: np.ndarray) -> bool:
@@ -72,10 +95,12 @@ def preprocess_for_detection(img_color: np.ndarray) -> Tuple[np.ndarray, bool]:
     Applies lighting-adaptive preprocessing before ArUco / template detection.
 
     For standard frames  : single CLAHE pass (original behaviour).
-    For low-light/IR frames: gamma lift → aggressive CLAHE → fast denoising.
+    For low-light/IR frames: gamma lift → aggressive CLAHE.
+    Denoising is intentionally NOT applied to the full frame here (too slow ~500ms);
+    the caller applies a fast GaussianBlur only to the small corridor ROI.
 
     Returns:
-        enhanced_gray : uint8 grayscale ready for detection
+        enhanced_gray : uint8 grayscale ready for detection and annotation
         lowlight      : True when the low-light path was taken
     """
     gray = cv2.cvtColor(img_color, cv2.COLOR_BGR2GRAY) if len(img_color.shape) == 3 else img_color.copy()
@@ -85,21 +110,14 @@ def preprocess_for_detection(img_color: np.ndarray) -> Tuple[np.ndarray, bool]:
         return _CLAHE.apply(gray), False
 
     # ── Low-light / IR path ──────────────────────────────────────────────────
-    # 1. Gamma correction: lifts shadows without blowing highlights
-    #    gamma < 1 brightens dark pixels; tuned to map mean ~50 → ~100
-    gamma = 0.55
-    lut = np.array([min(255, int((i / 255.0) ** gamma * 255)) for i in range(256)], dtype=np.uint8)
-    gamma_gray = lut[gray]
+    # 1. Gamma correction: lifts shadows non-linearly without blowing highlights
+    #    Uses pre-computed LUT (one-time cost at import) — ~0.5ms on full frame.
+    gamma_gray = _GAMMA_LUT[gray]
 
     # 2. Aggressive CLAHE with smaller tile size to sharpen local IR texture
     clahe_gray = _CLAHE_LOWLIGHT.apply(gamma_gray)
 
-    # 3. Fast non-local means denoising — removes IR sensor noise that can
-    #    confuse both ArUco corner detection and template matching.
-    #    h=7 keeps fine edges (ArUco borders) while smoothing grain.
-    denoised = cv2.fastNlMeansDenoising(clahe_gray, h=7, templateWindowSize=7, searchWindowSize=15)
-
-    return denoised, True
+    return clahe_gray, True
 
 
 def verify_tag_color(img_color: np.ndarray, box: Tuple[int, int, int, int]) -> bool:
@@ -122,9 +140,12 @@ def detect_aruco_marker(
     img_color: np.ndarray,
     target_id: int = ARUCO_TARGET_ID,
     c_bounds: Optional[Tuple[int, int, int, int]] = None,
+    lowlight: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Detects an ArUco fiducial marker in the camera frame or corridor ROI.
+    Uses the standard detector normally; switches to the IR-tuned detector
+    when lowlight=True for better detection in dark / night-vision frames.
     Returns: dict with box, center_y, corners, confidence, and id.
     """
     if not hasattr(cv2, "aruco") or _ARUCO_DICT is None:
@@ -140,10 +161,18 @@ def detect_aruco_marker(
 
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
 
-    if _ARUCO_DETECTOR is not None:
-        corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+    # In low-light mode apply a fast denoise blur to the ROI only (<<1ms)
+    if lowlight:
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    # Pick the appropriate detector
+    detector = (_ARUCO_DETECTOR_LOWLIGHT if (lowlight and _ARUCO_DETECTOR_LOWLIGHT is not None) else _ARUCO_DETECTOR)
+
+    if detector is not None:
+        corners, ids, _ = detector.detectMarkers(gray)
     else:
-        corners, ids, _ = cv2.aruco.detectMarkers(gray, _ARUCO_DICT, parameters=_ARUCO_PARAMS)
+        params = _ARUCO_PARAMS_LOWLIGHT if lowlight else _ARUCO_PARAMS
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, _ARUCO_DICT, parameters=params)
 
     if ids is not None and len(ids) > 0:
         for idx, mid in enumerate(ids.flatten()):
@@ -300,10 +329,10 @@ def detect_garage_status(
 
     # 4. Primary High-Precision Tracker: ArUco Marker ID 0
     # First search the vertical corridor (takes ~1ms) using enhanced image
-    aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax))
+    aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax), lowlight=_lowlight)
     # If not found in corridor ROI, search the full enhanced frame
     if aruco_res is None:
-        aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, None)
+        aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, None, lowlight=_lowlight)
 
     tag_detected = False
     tracking_mode = "NONE"
@@ -322,8 +351,10 @@ def detect_garage_status(
     else:
         # 5. Secondary / Fallback Tracker: Multi-Modal Template & Color Verification
         corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
-        # Use the pre-computed enhanced full-frame gray sliced to the corridor
-        corridor_gray = enhanced_gray_full[c_ymin:c_ymax, c_xmin:c_xmax]
+        # Slice the pre-computed enhanced gray to corridor; apply a fast Gaussian
+        # blur only here (<<1ms on a small ROI) to knock out IR grain before matching.
+        corridor_gray_raw = enhanced_gray_full[c_ymin:c_ymax, c_xmin:c_xmax]
+        corridor_gray = cv2.GaussianBlur(corridor_gray_raw, (5, 5), 0) if _lowlight else corridor_gray_raw
 
         best_score = -1.0
         best_loc: Optional[Tuple[int, int]] = None
@@ -566,7 +597,7 @@ def detect_garage_status(
         "open_percent": open_percent,
         "is_closed": is_closed,
         "is_open": is_open,
-        "confidence": float(best_score),
+        "confidence": max(0.0, float(best_score)),  # clamp: never expose negative scores
         "inference_ms": inference_ms,
         "tag_detected": tag_detected,
         "tracking_mode": tracking_mode,
@@ -577,7 +608,84 @@ def detect_garage_status(
     }
 
 
+class DetectionSmoother:
+    """
+    Wraps detect_garage_status() with temporal hysteresis to prevent single-frame
+    flickers to OPEN=100% when the ArUco marker is momentarily not detected.
+
+    Strategy:
+      - Positive detection (tag found)  → update state immediately.
+      - Negative detection (tag missing) → only transition to OPEN after
+        `miss_threshold` consecutive missed frames.
+      - While within the miss window, hold the last known good position.
+
+    Usage::
+
+        smoother = DetectionSmoother(miss_threshold=4)
+        result = smoother.run(image_input, annotate=True, output_annotated_path=...)
+    """
+
+    def __init__(self, miss_threshold: int = 4):
+        self.miss_threshold = miss_threshold
+        self._consecutive_misses: int = 0
+        self._last_good: Optional[Dict[str, Any]] = None
+
+    def run(
+        self,
+        image_input,
+        template_path=DEFAULT_TEMPLATE_PATH,
+        threshold: float = DEFAULT_THRESHOLD,
+        annotate: bool = False,
+        output_annotated_path=None,
+    ) -> Dict[str, Any]:
+        """
+        Same signature as detect_garage_status(); adds temporal smoothing on top.
+        The returned dict has an extra key: ``smoothed`` (bool) indicating whether
+        the result was held from a previous frame rather than freshly detected.
+        """
+        raw = detect_garage_status(
+            image_input=image_input,
+            template_path=template_path,
+            threshold=threshold,
+            annotate=annotate,
+            output_annotated_path=output_annotated_path,
+        )
+
+        tag_found = raw.get("tag_detected", False)
+
+        if tag_found:
+            # Good detection — reset miss counter and update last-known state
+            self._consecutive_misses = 0
+            self._last_good = dict(raw)
+            raw["smoothed"] = False
+            return raw
+
+        # Tag not detected this frame
+        self._consecutive_misses += 1
+
+        if self._consecutive_misses < self.miss_threshold and self._last_good is not None:
+            # Within the grace window — hold the last known good position
+            held = dict(self._last_good)
+            # Update fields that are always frame-accurate
+            held["inference_ms"] = raw["inference_ms"]
+            held["lowlight"] = raw["lowlight"]
+            held["annotated_path"] = raw["annotated_path"]
+            held["smoothed"] = True   # caller can display a "holding" indicator
+            return held
+
+        # Exceeded miss threshold — accept the raw (not-detected) result
+        self._last_good = None
+        raw["smoothed"] = False
+        return raw
+
+    def reset(self):
+        """Reset the smoother state (call when switching cameras or on reconnect)."""
+        self._consecutive_misses = 0
+        self._last_good = None
+
+
 def track_garage_door(
+
     interval: float = 1.0,
     duration: Optional[float] = None,
     annotate: bool = False,

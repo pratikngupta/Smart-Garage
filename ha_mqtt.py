@@ -33,7 +33,8 @@ import cv2
 import paho.mqtt.client as mqtt
 import requests
 
-from detector import detect_garage_status
+from detector import detect_garage_status, DetectionSmoother
+
 from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 from web_dashboard import GLOBAL_STATE, start_web_server
 
@@ -102,6 +103,7 @@ class HomeAssistantMQTTBridge:
 
         self.fast_polling_until = 0.0
         self.wake_event = threading.Event()
+        self._smoother = DetectionSmoother(miss_threshold=4)
 
         # Connect web dashboard trigger button to fast polling
         GLOBAL_STATE.register_trigger_callback(self.trigger_fast_polling)
@@ -356,10 +358,11 @@ class HomeAssistantMQTTBridge:
                     )
                 except Exception as err:
                     print(f"[{t_now}] Camera snapshot error: {err}", file=sys.stderr)
+                    self._smoother.reset()  # stale held-state would be misleading after a gap
                     time.sleep(IDLE_INTERVAL)
                     continue
 
-                res = detect_garage_status(
+                res = self._smoother.run(
                     image_input=img_path,
                     annotate=self.publish_camera or self.enable_web,
                     output_annotated_path=temp_annotated if (self.publish_camera or self.enable_web) else None,
