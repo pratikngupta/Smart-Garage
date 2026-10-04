@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +58,7 @@ AVAILABILITY_TOPIC = f"{BASE_TOPIC}/status"
 STATE_TOPIC = f"{BASE_TOPIC}/door/state"
 POSITION_TOPIC = f"{BASE_TOPIC}/door/position"
 COMMAND_TOPIC = f"{BASE_TOPIC}/door/set"
+TRIGGER_TOPIC = f"{BASE_TOPIC}/trigger"
 ATTRIBUTES_TOPIC = f"{BASE_TOPIC}/door/attributes"
 CONFIDENCE_TOPIC = f"{BASE_TOPIC}/door/confidence"
 INFERENCE_TOPIC = f"{BASE_TOPIC}/door/inference_ms"
@@ -65,6 +67,7 @@ IMAGE_TOPIC = f"{BASE_TOPIC}/annotated/image"
 # Polling intervals
 IDLE_INTERVAL = float(os.environ.get("POLL_INTERVAL_IDLE", "3.0"))  # Seconds when stationary
 MOVING_INTERVAL = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))  # Seconds when moving
+TRIGGER_FAST_POLL_DURATION = float(os.environ.get("TRIGGER_FAST_POLL_DURATION", "30.0"))  # Fast mode duration after button trigger
 
 
 class HomeAssistantMQTTBridge:
@@ -97,6 +100,11 @@ class HomeAssistantMQTTBridge:
         self.enable_web = enable_web
         self.web_server = None
 
+        self.fast_polling_until = 0.0
+        self.wake_event = threading.Event()
+
+        # Connect web dashboard trigger button to fast polling
+        GLOBAL_STATE.register_trigger_callback(self.trigger_fast_polling)
         GLOBAL_STATE.ha_configured = bool(self.ha_url and self.ha_token)
 
         self.client = mqtt.Client(
@@ -119,32 +127,48 @@ class HomeAssistantMQTTBridge:
         self.current_pct = 0
         self.stationary_count = 0
 
+    def trigger_fast_polling(self, duration: float = TRIGGER_FAST_POLL_DURATION):
+        """Switches immediately to POLL_INTERVAL_MOVING mode for duration seconds and wakes up loop."""
+        self.fast_polling_until = max(self.fast_polling_until, time.time() + duration)
+        self.stationary_count = 0
+        print(f"[*] Button triggered! Switched to MOVING polling mode ({MOVING_INTERVAL}s) for {duration:.0f}s.", flush=True)
+        self.wake_event.set()
+
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         print(f"Connected to MQTT broker (rc: {rc})")
-        # Subscribe to command topic to receive OPEN / CLOSE / STOP from HA
+        # Subscribe to command & trigger topics from HA
         client.subscribe(COMMAND_TOPIC, qos=1)
+        client.subscribe(TRIGGER_TOPIC, qos=1)
+        client.subscribe(f"{BASE_TOPIC}/door/trigger", qos=1)
         client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
         self.publish_discovery()
 
     def _on_message(self, client, userdata, msg):
-        """Handles incoming command payloads from Home Assistant."""
+        """Handles incoming command & trigger payloads from Home Assistant."""
         try:
+            topic = msg.topic
             payload = msg.payload.decode("utf-8").strip().upper()
-            print(f"Received command from HA: '{payload}' (current door state: {self.current_state}, {self.current_pct}%)")
+            print(f"Received MQTT command on '{topic}': '{payload}' (current door state: {self.current_state}, {self.current_pct}%)", flush=True)
 
-            if payload == "OPEN":
-                if self.current_pct < 90:
-                    self.trigger_garage_button()
-                else:
-                    print("Door is already open/opening; ignoring OPEN command.")
-            elif payload == "CLOSE":
-                if self.current_pct > 10:
-                    self.trigger_garage_button()
-                else:
-                    print("Door is already closed/closing; ignoring CLOSE command.")
-            elif payload == "STOP":
-                if self.current_state in ["opening", "closing"]:
-                    self.trigger_garage_button()
+            # When the garage door button is pressed, immediately switch to POLL_INTERVAL_MOVING mode!
+            self.trigger_fast_polling()
+
+            if topic == COMMAND_TOPIC:
+                if payload == "OPEN":
+                    if self.current_pct < 90:
+                        self.trigger_garage_button()
+                    else:
+                        print("Door is already open/opening; ignoring OPEN command.", flush=True)
+                elif payload == "CLOSE":
+                    if self.current_pct > 10:
+                        self.trigger_garage_button()
+                    else:
+                        print("Door is already closed/closing; ignoring CLOSE command.", flush=True)
+                elif payload == "STOP":
+                    if self.current_state in ["opening", "closing"]:
+                        self.trigger_garage_button()
+            elif "trigger" in topic:
+                print(f"[*] Button trigger notification received on {topic}. Fast tracking active.", flush=True)
         except Exception as e:
             print(f"Error processing command {msg.payload}: {e}", file=sys.stderr)
 
@@ -411,18 +435,28 @@ class HomeAssistantMQTTBridge:
                 if self.publish_camera and img_bytes:
                     self.client.publish(IMAGE_TOPIC, payload=img_bytes, qos=0, retain=False)
 
+                # Check if in fast MOVING mode (due to motion, or recently pressed button)
+                is_fast_mode = (
+                    (time.time() < self.fast_polling_until)
+                    or (motion != "stationary")
+                    or (self.stationary_count < 3)
+                )
+                sleep_time = MOVING_INTERVAL if is_fast_mode else IDLE_INTERVAL
+                mode_str = f"MOVING ({sleep_time:.1f}s)" if is_fast_mode else f"IDLE ({sleep_time:.1f}s)"
+
                 # Console log
                 bar_len = 20
                 filled = int(bar_len * (pct / 100.0))
                 bar = "#" * filled + "-" * (bar_len - filled)
                 print(
-                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Conf: {conf:.0f}% | Inf: {inf_ms:.1f}ms",
+                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Mode: {mode_str:<13} | Conf: {conf:.0f}% | Inf: {inf_ms:.1f}ms",
                     flush=True,
                 )
 
-                # Dynamic sleep: fast polling while moving, idle polling when stopped
-                sleep_time = MOVING_INTERVAL if motion != "stationary" or self.stationary_count < 3 else IDLE_INTERVAL
-                time.sleep(sleep_time)
+                # Dynamic interruptible sleep: fast polling while moving/triggered, idle polling when stopped.
+                # If garage door open button is pressed while sleeping in idle mode, wake_event immediately interrupts sleep!
+                self.wake_event.wait(timeout=sleep_time)
+                self.wake_event.clear()
 
         except KeyboardInterrupt:
             print("\nShutting down bridge...")

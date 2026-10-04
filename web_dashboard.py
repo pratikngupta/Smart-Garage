@@ -58,6 +58,34 @@ class DashboardState:
             }
         ]
         self.ha_configured = False
+        self.fast_polling_until = 0.0
+        self.wake_event = threading.Event()
+        self.on_trigger_callbacks: List[Any] = []
+
+    def register_trigger_callback(self, cb):
+        self.on_trigger_callbacks.append(cb)
+
+    def trigger_fast_polling(self, duration: float = 30.0):
+        with self.lock:
+            self.fast_polling_until = max(self.fast_polling_until, time.time() + duration)
+            self.events.insert(0, {
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "type": "trigger",
+                "message": f"Door button triggered - Switched to FAST polling ({duration:.0f}s)",
+                "status": self.status,
+            })
+            self.events = self.events[:50]
+        self.wake_event.set()
+        for cb in self.on_trigger_callbacks:
+            try:
+                cb(duration)
+            except TypeError:
+                try:
+                    cb()
+                except Exception:
+                    pass
+            except Exception:
+                pass
 
     def update(self, detection: Dict[str, Any], motion: str = "stationary", jpeg_bytes: Optional[bytes] = None):
         with self.lock:
@@ -94,6 +122,9 @@ class DashboardState:
 
     def get_status_dict(self) -> Dict[str, Any]:
         with self.lock:
+            now_ts = time.time()
+            is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
+            rem = max(0, int(self.fast_polling_until - now_ts))
             return {
                 "status": self.status,
                 "open_percent": self.open_percent,
@@ -104,6 +135,8 @@ class DashboardState:
                 "tag_detected": self.tag_detected,
                 "y_pos": self.y_pos,
                 "motion": self.motion,
+                "is_fast_mode": is_fast,
+                "fast_remaining_sec": rem,
                 "last_updated": self.last_updated,
                 "frame_id": self.frame_id,
                 "events": self.events[:15],
@@ -1195,6 +1228,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
 
         elif path == "/api/trigger":
+            # Switch to fast polling mode immediately upon button trigger
+            fast_duration = float(os.environ.get("TRIGGER_FAST_POLL_DURATION", "30.0"))
+            GLOBAL_STATE.trigger_fast_polling(duration=fast_duration)
+
             # Optional HA trigger
             ha_url = os.environ.get("HA_URL", "")
             ha_token = os.environ.get("HA_TOKEN", "")
@@ -1212,7 +1249,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(json.dumps({"success": True, "message": f"Button {ha_button} pressed via HA API."}).encode("utf-8"))
+                    self.wfile.write(json.dumps({
+                        "success": True,
+                        "message": f"Button {ha_button} pressed via HA API. Fast tracking enabled for {fast_duration:.0f}s.",
+                    }).encode("utf-8"))
                     return
                 except Exception as e:
                     self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -1226,7 +1266,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({
                 "success": True,
-                "message": "Operate command received. (Set HA_URL & HA_TOKEN in .env to press physical button)",
+                "message": f"Trigger received! Fast vision tracking enabled for {fast_duration:.0f}s.",
             }).encode("utf-8"))
 
 
@@ -1235,6 +1275,9 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
     print(f"[Dashboard Background Updater] Starting loop with camera {webhook_url}...", flush=True)
     temp_annotated = Path("snapshots/ha_latest_annotated.jpg")
     last_pct = None
+
+    idle_interval = float(os.environ.get("POLL_INTERVAL_IDLE", str(poll_interval)))
+    moving_interval = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))
 
     while True:
         try:
@@ -1261,7 +1304,6 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
             img_bytes = temp_annotated.read_bytes() if temp_annotated.exists() else None
             GLOBAL_STATE.update(res, motion=motion, jpeg_bytes=img_bytes)
         except Exception as e:
-            # If camera isn't accessible, try testing against any existing local sample snapshot
             sample = Path("snapshots/snapshot_20261004_141957.jpg")
             if sample.exists():
                 try:
@@ -1270,7 +1312,12 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
                     GLOBAL_STATE.update(res, motion="stationary", jpeg_bytes=img_bytes)
                 except Exception:
                     pass
-        time.sleep(poll_interval)
+
+        # Switch to moving interval if motion detected or recently triggered
+        is_fast = (time.time() < GLOBAL_STATE.fast_polling_until) or (last_pct is not None and motion != "stationary")
+        sleep_time = moving_interval if is_fast else idle_interval
+        GLOBAL_STATE.wake_event.wait(timeout=sleep_time)
+        GLOBAL_STATE.wake_event.clear()
 
 
 def start_web_server(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST, start_updater: bool = False, webhook_url: str = DEFAULT_WEBHOOK_URL) -> ThreadingHTTPServer:

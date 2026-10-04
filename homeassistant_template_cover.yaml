@@ -19,29 +19,41 @@ template:
         position: >-
           {{ states('sensor.garage_camera_door_position') | int(0) }}
 
-        # 3. Open action: triggers button if door is not already open
+        # 3. Open action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
         open_cover:
           - condition: template
             value_template: >-
               {{ (states('sensor.garage_camera_door_position') | int(0)) < 90 }}
-          - action: button.press
-            target:
-              entity_id: button.garage_smart_garage_garage_door_trigger
-              
-        # 4. Close action: triggers button if door is not already closed
-        close_cover:
-          - condition: template
-            value_template: >-
-              {{ (states('sensor.garage_camera_door_position') | int(0)) > 10 }}
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/trigger"
+              payload: "OPEN"
           - action: button.press
             target:
               entity_id: button.garage_smart_garage_garage_door_trigger
 
-        # 5. Stop action: triggers button if door is currently in motion
+        # 4. Close action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
+        close_cover:
+          - condition: template
+            value_template: >-
+              {{ (states('sensor.garage_camera_door_position') | int(0)) > 10 }}
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/trigger"
+              payload: "CLOSE"
+          - action: button.press
+            target:
+              entity_id: button.garage_smart_garage_garage_door_trigger
+
+        # 5. Stop action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
         stop_cover:
           - condition: template
             value_template: >-
               {{ is_state('cover.garage_camera_vision', 'opening') or is_state('cover.garage_camera_vision', 'closing') }}
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/trigger"
+              payload: "STOP"
           - action: button.press
             target:
               entity_id: button.garage_smart_garage_garage_door_trigger
