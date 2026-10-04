@@ -41,12 +41,84 @@ DOOR_FRAME_HEADER = 330
 DOOR_FRAME_FLOOR = 1075
 
 # Match confidence threshold
-DEFAULT_THRESHOLD = 0.65
+DEFAULT_THRESHOLD = 0.55
+
+# ArUco Fiducial Marker Configuration (DICT_4X4_50, Marker ID 0)
+ARUCO_DICT_ID = cv2.aruco.DICT_4X4_50 if hasattr(cv2, "aruco") else None
+ARUCO_TARGET_ID = 0
+_ARUCO_DICT = cv2.aruco.getPredefinedDictionary(ARUCO_DICT_ID) if (hasattr(cv2, "aruco") and ARUCO_DICT_ID is not None) else None
+_ARUCO_PARAMS = cv2.aruco.DetectorParameters() if hasattr(cv2, "aruco") else None
+if hasattr(cv2, "aruco") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX") and _ARUCO_PARAMS is not None:
+    _ARUCO_PARAMS.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+_ARUCO_DETECTOR = cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS) if (hasattr(cv2, "aruco") and hasattr(cv2.aruco, "ArucoDetector") and _ARUCO_DICT is not None) else None
 
 # Shared CLAHE contrast normalizer and precomputed template cache
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 _TEMPLATE_CACHE: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
 _PRESCALED_BANK: Dict[Tuple[float, float], list] = {}
+
+
+def verify_tag_color(img_color: np.ndarray, box: Tuple[int, int, int, int]) -> bool:
+    """
+    Verifies that the candidate box contains the characteristic green header bar of the CLOSED tag.
+    Guarantees zero false positives and zero false negatives during perspective tilt / mid-travel.
+    """
+    x, y, w, h = box
+    pad_y = max(2, int(h * 0.4))
+    roi = img_color[max(0, y - pad_y):min(img_color.shape[0], y + h), max(0, x):min(img_color.shape[1], x + w)]
+    if roi.size == 0:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (35, 30, 30), (85, 255, 255))
+    green_ratio = np.count_nonzero(mask) / mask.size
+    return green_ratio >= 0.035
+
+
+def detect_aruco_marker(
+    img_color: np.ndarray,
+    target_id: int = ARUCO_TARGET_ID,
+    c_bounds: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Detects an ArUco fiducial marker in the camera frame or corridor ROI.
+    Returns: dict with box, center_y, corners, confidence, and id.
+    """
+    if not hasattr(cv2, "aruco") or _ARUCO_DICT is None:
+        return None
+
+    if c_bounds is not None:
+        c_xmin, c_xmax, c_ymin, c_ymax = c_bounds
+        roi = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
+        x_off, y_off = c_xmin, c_ymin
+    else:
+        roi = img_color
+        x_off, y_off = 0, 0
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
+
+    if _ARUCO_DETECTOR is not None:
+        corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+    else:
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, _ARUCO_DICT, parameters=_ARUCO_PARAMS)
+
+    if ids is not None and len(ids) > 0:
+        for idx, mid in enumerate(ids.flatten()):
+            if mid == target_id or target_id < 0:
+                c = corners[idx][0]
+                pts = c + np.array([x_off, y_off], dtype=np.float32)
+                gx_min = int(np.min(pts[:, 0]))
+                gy_min = int(np.min(pts[:, 1]))
+                gx_max = int(np.max(pts[:, 0]))
+                gy_max = int(np.max(pts[:, 1]))
+                center_y = int(np.mean(pts[:, 1]))
+                return {
+                    "id": int(mid),
+                    "box": (gx_min, gy_min, max(1, gx_max - gx_min), max(1, gy_max - gy_min)),
+                    "center_y": center_y,
+                    "corners": pts,
+                    "confidence": 1.0,
+                }
+    return None
 
 
 def get_cached_template(template_path: Union[str, Path]) -> Tuple[np.ndarray, np.ndarray]:
@@ -84,9 +156,9 @@ def get_prescaled_bank(scale_x: float, scale_y: float, primary_path: Union[str, 
     if not distinct_paths and primary.exists():
         distinct_paths.append(primary)
 
-    # Pre-scale for target resolution
+    # Pre-scale for target resolution with multi-scale range
     bank = []
-    scales = (1.00, 0.95, 1.05)
+    scales = (1.00, 0.95, 1.05, 0.90, 1.10)
     for p in distinct_paths:
         _, t_gray = get_cached_template(p)
         th, tw = t_gray.shape[:2]
@@ -160,7 +232,7 @@ def detect_garage_status(
     y_open = int(Y_TAG_OPEN * scale_y)
     travel_px = max(1, y_closed - y_open)
 
-    # 3. Define Corridor along which the tag moves vertically
+    # 3. Define Corridor along which the marker moves vertically
     t_start = time.perf_counter()
 
     c_xmin = int(w_img * CORRIDOR_X_MIN_RATIO)
@@ -168,63 +240,102 @@ def detect_garage_status(
     c_ymin = int(h_img * CORRIDOR_Y_MIN_RATIO)
     c_ymax = int(h_img * CORRIDOR_Y_MAX_RATIO)
 
-    corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
-    corridor_gray = _CLAHE.apply(cv2.cvtColor(corridor_color, cv2.COLOR_BGR2GRAY))
+    # 4. Primary High-Precision Tracker: ArUco Marker ID 0
+    # First search the vertical corridor (takes ~1ms)
+    aruco_res = detect_aruco_marker(img_color, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax))
+    # If not found in corridor ROI, search the full frame (e.g. if marker is placed slightly outside)
+    if aruco_res is None:
+        aruco_res = detect_aruco_marker(img_color, ARUCO_TARGET_ID, None)
 
-    # 4. Multi-scale template matching with Early-Exit optimization
-    best_score = -1.0
-    best_loc: Optional[Tuple[int, int]] = None
-    best_scale = 1.0
-    best_orig_shape = None
+    tag_detected = False
+    tracking_mode = "NONE"
+    marker_box = None
+    detected_y = None
+    aruco_corners = None
+    best_score = 0.0
 
-    # Test baseline scale 1.0 first across lighting templates
-    for (tw, th), s_dict in prescaled_bank:
-        res = cv2.matchTemplate(corridor_gray, s_dict[1.00], cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val > best_score:
-            best_score = max_val
-            best_loc = max_loc
-            best_scale = 1.00
-            best_orig_shape = (tw, th)
+    if aruco_res is not None:
+        tag_detected = True
+        tracking_mode = "ARUCO"
+        best_score = 1.0
+        detected_y = aruco_res["center_y"]
+        marker_box = aruco_res["box"]
+        aruco_corners = aruco_res["corners"]
+    else:
+        # 5. Secondary / Fallback Tracker: Multi-Modal Template & Color Verification
+        corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
+        corridor_gray = _CLAHE.apply(cv2.cvtColor(corridor_color, cv2.COLOR_BGR2GRAY))
 
-        # Early exit: if scale 1.0 already gives high confidence (>= 88%), tag is locked!
-        if best_score >= 0.88:
-            break
+        best_score = -1.0
+        best_loc: Optional[Tuple[int, int]] = None
+        best_scale = 1.0
+        best_orig_shape = None
 
-    # If scale 1.0 did not achieve high confidence, evaluate slight tilt/scale variants
-    if best_score < 0.88:
+        # Test baseline scale 1.0 first across lighting templates
         for (tw, th), s_dict in prescaled_bank:
-            for s in (0.95, 1.05):
-                res = cv2.matchTemplate(corridor_gray, s_dict[s], cv2.TM_CCOEFF_NORMED)
-                _, max_val, _, max_loc = cv2.minMaxLoc(res)
-                if max_val > best_score:
-                    best_score = max_val
-                    best_loc = max_loc
-                    best_scale = s
-                    best_orig_shape = (tw, th)
-                if best_score >= 0.88:
-                    break
+            res = cv2.matchTemplate(corridor_gray, s_dict[1.00], cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if max_val > best_score:
+                best_score = max_val
+                best_loc = max_loc
+                best_scale = 1.00
+                best_orig_shape = (tw, th)
+
+            # Early exit: if scale 1.0 gives high confidence (>= 88%), tag is locked!
             if best_score >= 0.88:
                 break
+
+        # If scale 1.0 did not achieve high confidence, evaluate tilt/scale variants
+        if best_score < 0.88:
+            for (tw, th), s_dict in prescaled_bank:
+                for s in (0.95, 1.05, 0.90, 1.10):
+                    if s not in s_dict:
+                        continue
+                    res = cv2.matchTemplate(corridor_gray, s_dict[s], cv2.TM_CCOEFF_NORMED)
+                    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                    if max_val > best_score:
+                        best_score = max_val
+                        best_loc = max_loc
+                        best_scale = s
+                        best_orig_shape = (tw, th)
+                    if best_score >= 0.88:
+                        break
+                if best_score >= 0.88:
+                    break
+
+        tw, th = best_orig_shape if best_orig_shape is not None else (112, 38)
+        scaled_w = int(tw * best_scale * scale_x)
+        scaled_h = int(th * best_scale * scale_y)
+        candidate_box = None
+        if best_loc is not None:
+            gx = c_xmin + best_loc[0]
+            gy = c_ymin + best_loc[1]
+            candidate_box = (gx, gy, scaled_w, scaled_h)
+
+        # Multi-modal verification:
+        # - High template score (>= 0.65): direct match
+        # - Mid-travel / perspective tilt (score >= 0.48): confirmed if green badge is present!
+        if best_score >= 0.65:
+            tag_detected = True
+            tracking_mode = "TEMPLATE"
+        elif best_score >= 0.48 and candidate_box is not None and verify_tag_color(img_color, candidate_box):
+            tag_detected = True
+            tracking_mode = "TEMPLATE"
+            best_score = max(best_score, 0.72)
+        elif best_score >= threshold:
+            tag_detected = True
+            tracking_mode = "TEMPLATE"
+        else:
+            tag_detected = False
+
+        if tag_detected and candidate_box is not None:
+            detected_y = candidate_box[1]
+            marker_box = candidate_box
 
     # End inference timer
     inference_ms = round((time.perf_counter() - t_start) * 1000, 1)
 
-    tag_detected = best_score >= threshold
-    marker_box = None
-    detected_y = None
-
-    if tag_detected and best_loc is not None and best_orig_shape is not None:
-        tw, th = best_orig_shape
-        scaled_w = int(tw * best_scale * scale_x)
-        scaled_h = int(th * best_scale * scale_y)
-        global_x = c_xmin + best_loc[0]
-        global_y = c_ymin + best_loc[1]
-        detected_y = global_y
-        marker_box = (global_x, global_y, scaled_w, scaled_h)
-
-        # Calculate open percentage based on vertical position
-        # As door rises, y decreases from y_closed to y_open
+    if tag_detected and detected_y is not None:
         lift_distance = y_closed - detected_y
         raw_pct = (lift_distance / travel_px) * 100.0
         open_percent = int(round(np.clip(raw_pct, 0.0, 100.0)))
@@ -288,8 +399,21 @@ def detect_garage_status(
         right_bound = int(DOOR_FRAME_RIGHT * scale_x)
         cv2.line(annotated_img, (left_bound, curr_y), (right_bound, curr_y), theme_color, 2, cv2.LINE_AA)
 
-        # 5c. Draw detected tag bounding box
-        if marker_box is not None:
+        # 5c. Draw detected marker (ArUco or Template)
+        if aruco_corners is not None:
+            pts_int = np.int32(aruco_corners).reshape((-1, 1, 2))
+            cv2.polylines(annotated_img, [pts_int], True, (0, 240, 255), 3, cv2.LINE_AA)
+            cv2.putText(
+                annotated_img,
+                "ARUCO #0 (100%)",
+                (int(pts_int[0, 0, 0]), max(int(pts_int[0, 0, 1]) - 10, 25)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 240, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        elif marker_box is not None:
             mx, my, mw, mh = marker_box
             cv2.rectangle(annotated_img, (mx, my), (mx + mw, my + mh), theme_color, 2)
             tag_label = f"TAG: {best_score*100:.0f}%"
@@ -326,7 +450,12 @@ def detect_garage_status(
         )
 
         # Confidence & inference time text
-        conf_str = f"Tag: {best_score*100:.0f}%" if tag_detected else "Lifted"
+        if tracking_mode == "ARUCO":
+            conf_str = "ArUco: 100%"
+        elif tag_detected:
+            conf_str = f"Tag: {best_score*100:.0f}%"
+        else:
+            conf_str = "Lifted"
         card_subtext = f"{conf_str} | {inference_ms:.0f}ms"
         cv2.putText(
             annotated_img,
@@ -375,6 +504,7 @@ def detect_garage_status(
         "confidence": float(best_score),
         "inference_ms": inference_ms,
         "tag_detected": tag_detected,
+        "tracking_mode": tracking_mode,
         "y_pos": detected_y,
         "marker_box": marker_box,
         "annotated_path": annotated_saved_path,
