@@ -772,8 +772,8 @@ HTML_PAGE = """<!DOCTYPE html>
         </svg>
       </div>
       <div class="brand-text">
-        <h1>GARAGE VISION AI <span style="font-size:0.65em; background:rgba(6,182,212,0.2); color:#38BDF8; padding:2px 8px; border-radius:6px;">LIVE</span></h1>
-        <p>Real-Time Computer Vision Tracking</p>
+        <h1>GARAGE VISION <span style="font-size:0.65em; background:rgba(6,182,212,0.2); color:#38BDF8; padding:2px 8px; border-radius:6px;">LIVE</span></h1>
+        <p>Real Time Garage Tracking</p>
       </div>
     </div>
 
