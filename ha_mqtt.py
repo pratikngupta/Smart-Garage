@@ -57,6 +57,7 @@ POSITION_TOPIC = f"{BASE_TOPIC}/door/position"
 COMMAND_TOPIC = f"{BASE_TOPIC}/door/set"
 ATTRIBUTES_TOPIC = f"{BASE_TOPIC}/door/attributes"
 CONFIDENCE_TOPIC = f"{BASE_TOPIC}/door/confidence"
+INFERENCE_TOPIC = f"{BASE_TOPIC}/door/inference_ms"
 IMAGE_TOPIC = f"{BASE_TOPIC}/annotated/image"
 
 # Polling intervals
@@ -256,7 +257,27 @@ class HomeAssistantMQTTBridge:
             retain=True,
         )
 
-        # 4. Camera Entity (Annotated Feed)
+        # 4. Inference Time Sensor -> sensor.garage_camera_inference_time
+        inf_sensor_config = {
+            "name": "Garage Camera Inference Time",
+            "unique_id": "garage_camera_door_inference_time",
+            "object_id": "garage_camera_inference_time",
+            "state_topic": INFERENCE_TOPIC,
+            "unit_of_measurement": "ms",
+            "state_class": "measurement",
+            "entity_category": "diagnostic",
+            "icon": "mdi:timer-outline",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/sensor/garage_camera/inference_time/config",
+            json.dumps(inf_sensor_config),
+            qos=1,
+            retain=True,
+        )
+
+        # 5. Camera Entity (Annotated Feed)
         if self.publish_camera:
             camera_config = {
                 "name": "Garage Door Status Camera",
@@ -307,6 +328,7 @@ class HomeAssistantMQTTBridge:
 
                 pct = res["open_percent"]
                 conf = res["confidence"] * 100
+                inf_ms = res["inference_ms"]
                 self.current_pct = pct
 
                 # Determine dynamic motion state with jitter deadband
@@ -343,6 +365,7 @@ class HomeAssistantMQTTBridge:
                 self.client.publish(STATE_TOPIC, payload=ha_state, qos=0, retain=True)
                 self.client.publish(POSITION_TOPIC, payload=str(pct), qos=0, retain=True)
                 self.client.publish(CONFIDENCE_TOPIC, payload=f"{conf:.1f}", qos=0, retain=True)
+                self.client.publish(INFERENCE_TOPIC, payload=f"{inf_ms:.1f}", qos=0, retain=True)
 
                 # Publish JSON attributes
                 attrs = {
@@ -350,6 +373,7 @@ class HomeAssistantMQTTBridge:
                     "motion": motion,
                     "open_percent": pct,
                     "confidence": round(conf, 1),
+                    "inference_ms": inf_ms,
                     "tag_detected": res["tag_detected"],
                     "y_position": res["y_pos"],
                 }
@@ -369,7 +393,7 @@ class HomeAssistantMQTTBridge:
                 filled = int(bar_len * (pct / 100.0))
                 bar = "#" * filled + "-" * (bar_len - filled)
                 print(
-                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Conf: {conf:.0f}%",
+                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Conf: {conf:.0f}% | Inf: {inf_ms:.1f}ms",
                     flush=True,
                 )
 

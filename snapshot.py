@@ -159,10 +159,12 @@ def main():
             status = res["status"]
             pct = res["open_percent"]
             conf = res["confidence"] * 100
+            inf_ms = res["inference_ms"]
             print("=" * 40)
             print(f"  GARAGE DOOR STATUS : {status}")
             print(f"  OPEN PERCENTAGE    : {pct}%")
             print(f"  Confidence         : {conf:.1f}%")
+            print(f"  Inference Time     : {inf_ms} ms")
             if res["annotated_path"]:
                 print(f"  Annotated image    : {res['annotated_path']}")
             print("=" * 40)

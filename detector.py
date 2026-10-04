@@ -108,6 +108,8 @@ def detect_garage_status(
     travel_px = max(1, y_closed - y_open)
 
     # 3. Define Corridor along which the tag moves vertically
+    t_start = time.perf_counter()
+
     c_xmin = int(w_img * CORRIDOR_X_MIN_RATIO)
     c_xmax = int(w_img * CORRIDOR_X_MAX_RATIO)
     c_ymin = int(h_img * CORRIDOR_Y_MIN_RATIO)
@@ -144,6 +146,9 @@ def detect_garage_status(
             best_score = max_val
             best_loc = max_loc
             best_scale = s
+
+    # End inference timer
+    inference_ms = round((time.perf_counter() - t_start) * 1000, 1)
 
     tag_detected = best_score >= threshold
     marker_box = None
@@ -256,12 +261,13 @@ def detect_garage_status(
             cv2.LINE_AA,
         )
 
-        # Confidence text
-        conf_str = f"Match: {best_score*100:.0f}%" if tag_detected else "Lifted above frame"
+        # Confidence & inference time text
+        conf_str = f"Match: {best_score*100:.0f}%" if tag_detected else "Lifted"
+        card_subtext = f"{conf_str} | {inference_ms:.0f}ms"
         cv2.putText(
             annotated_img,
-            conf_str,
-            (card_x + 340, card_y + 35),
+            card_subtext,
+            (card_x + 310, card_y + 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
             (200, 200, 200),
@@ -303,6 +309,7 @@ def detect_garage_status(
         "is_closed": is_closed,
         "is_open": is_open,
         "confidence": float(best_score),
+        "inference_ms": inference_ms,
         "tag_detected": tag_detected,
         "y_pos": detected_y,
         "marker_box": marker_box,
@@ -391,7 +398,7 @@ def track_garage_door(
             bar = "#" * filled_len + "-" * (bar_len - filled_len)
 
             print(
-                f"[{t_now}] {motion:<10} | [{bar}] {pct:>3}% | Status: {status:<14} | Conf: {res['confidence']*100:.0f}%"
+                f"[{t_now}] {motion:<10} | [{bar}] {pct:>3}% | Status: {status:<14} | Conf: {res['confidence']*100:.0f}% | Inf: {res['inference_ms']}ms"
             )
 
             if on_update:
@@ -537,6 +544,7 @@ def main():
     print(f"  GARAGE DOOR STATUS : {status}")
     print(f"  OPEN PERCENTAGE    : {pct}% [{bar}]")
     print(f"  Confidence         : {conf:.1f}%")
+    print(f"  Inference Time     : {result['inference_ms']} ms")
     if result["annotated_path"]:
         print(f"  Annotated image    : {result['annotated_path']}")
     print("=" * 45)
