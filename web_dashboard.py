@@ -9,6 +9,7 @@ displaying live door height percentage, inference benchmarks, and triggering doo
 
 import argparse
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -31,6 +32,37 @@ from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
 DEFAULT_PORT = int(os.environ.get("WEB_PORT", "8080"))
 DEFAULT_HOST = os.environ.get("WEB_HOST", "0.0.0.0")
+
+
+def make_ws_frame(message: str) -> bytes:
+    """Encode a text message into an unmasked RFC 6455 WebSocket frame (server to client)."""
+    payload = message.encode("utf-8")
+    length = len(payload)
+    if length <= 125:
+        header = bytes([0x81, length])
+    elif length <= 65535:
+        header = bytes([0x81, 126]) + length.to_bytes(2, "big")
+    else:
+        header = bytes([0x81, 127]) + length.to_bytes(8, "big")
+    return header + payload
+
+
+def generate_standby_frame() -> bytes:
+    """Generate a clean 16:9 dark neutral standby frame with CV reticle for initial state or gaps."""
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    img[:] = (15, 15, 18)  # dark zinc #121215
+    # Technical coordinate grid
+    for x in range(0, 1280, 80):
+        cv2.line(img, (x, 0), (x, 720), (28, 28, 34), 1)
+    for y in range(0, 720, 80):
+        cv2.line(img, (0, y), (1280, y), (28, 28, 34), 1)
+    # Technical center reticle
+    cv2.drawMarker(img, (640, 360), (70, 70, 80), cv2.MARKER_CROSS, 36, 1)
+    cv2.circle(img, (640, 360), 48, (45, 45, 55), 1)
+    cv2.putText(img, "GARAGE VISION // STANDBY - AWAITING CAMERA STREAM", (330, 365), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (150, 150, 160), 1, cv2.LINE_AA)
+    cv2.putText(img, "RESOLUTION: 2304x1296 (CORRIDOR ROI)", (455, 395), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (95, 95, 105), 1, cv2.LINE_AA)
+    ret, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return jpeg.tobytes() if ret else b""
 
 
 class DashboardState:
@@ -63,9 +95,39 @@ class DashboardState:
         self.fast_polling_until = 0.0
         self.wake_event = threading.Event()
         self.on_trigger_callbacks: List[Any] = []
+        self.ws_clients: List[Any] = []
+        self.ws_lock = threading.Lock()
 
     def register_trigger_callback(self, cb):
         self.on_trigger_callbacks.append(cb)
+
+    def add_ws_client(self, sock):
+        with self.ws_lock:
+            if sock not in self.ws_clients:
+                self.ws_clients.append(sock)
+
+    def remove_ws_client(self, sock):
+        with self.ws_lock:
+            if sock in self.ws_clients:
+                self.ws_clients.remove(sock)
+
+    def broadcast_ws(self, data: Optional[Dict[str, Any]] = None):
+        if data is None:
+            data = self.get_status_dict()
+        try:
+            frame = make_ws_frame(json.dumps(data))
+        except Exception:
+            return
+        with self.ws_lock:
+            dead = []
+            for sock in self.ws_clients:
+                try:
+                    sock.sendall(frame)
+                except Exception:
+                    dead.append(sock)
+            for s in dead:
+                if s in self.ws_clients:
+                    self.ws_clients.remove(s)
 
     def trigger_fast_polling(self, duration: float = 30.0):
         with self.lock:
@@ -88,6 +150,7 @@ class DashboardState:
                     pass
             except Exception:
                 pass
+        self.broadcast_ws()
 
     def update(self, detection: Dict[str, Any], motion: str = "stationary", jpeg_bytes: Optional[bytes] = None):
         with self.lock:
@@ -122,6 +185,8 @@ class DashboardState:
                 })
                 # Keep last 50 events
                 self.events = self.events[:50]
+
+        self.broadcast_ws()
 
     def get_status_dict(self) -> Dict[str, Any]:
         with self.lock:
@@ -162,34 +227,57 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Smart Garage AI | Live Vision Dashboard</title>
+  <title>Garage Vision HUD // System Node 01</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@300;400;500;600;700&family=Geist:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg-primary: #070A12;
-      --bg-secondary: #0D1322;
-      --bg-card: rgba(17, 24, 43, 0.75);
-      --bg-card-hover: rgba(23, 33, 58, 0.85);
-      --border-subtle: rgba(255, 255, 255, 0.08);
-      --border-glow: rgba(56, 189, 248, 0.25);
-      
-      --accent-emerald: #10B981;
-      --accent-emerald-glow: rgba(16, 185, 129, 0.35);
-      --accent-amber: #F59E0B;
-      --accent-amber-glow: rgba(245, 158, 11, 0.35);
-      --accent-crimson: #EF4444;
-      --accent-crimson-glow: rgba(239, 68, 68, 0.35);
-      --accent-cyan: #06B6D4;
-      --accent-cyan-glow: rgba(6, 182, 212, 0.35);
-      
-      --text-main: #F8FAFC;
-      --text-muted: #94A3B8;
-      --text-dark: #64748B;
-      
-      --theme-current: var(--accent-emerald);
-      --theme-glow: var(--accent-emerald-glow);
+      /* Foundation Palette: Zinc / Slate Dark Mode */
+      --bg-canvas: #09090b;       /* bg-zinc-950 */
+      --bg-panel: #111114;        /* Deep structural panel */
+      --bg-surface: #18181b;      /* bg-zinc-900 surface */
+      --bg-surface-hover: #222226;
+      --bg-subtle: #141417;
+
+      /* Sharp 1px Structural Borders (No diffuse glows) */
+      --border-primary: #27272a;   /* border-zinc-800 */
+      --border-secondary: #1f1f23;
+      --border-active: #3f3f46;    /* border-zinc-700 */
+
+      /* High-contrast Typographic Hierarchy */
+      --text-main: #f4f4f5;        /* text-zinc-100 */
+      --text-muted: #a1a1aa;       /* text-zinc-400 */
+      --text-dim: #71717a;         /* text-zinc-500 */
+      --text-dark: #52525b;        /* text-zinc-600 */
+
+      /* Technical Status Colors (Flat, sharp borders) */
+      --state-closed: #34d399;     /* Emerald */
+      --state-closed-bg: rgba(16, 185, 129, 0.08);
+      --state-closed-border: rgba(16, 185, 129, 0.35);
+
+      --state-open: #f87171;       /* Crimson */
+      --state-open-bg: rgba(239, 68, 68, 0.08);
+      --state-open-border: rgba(239, 68, 68, 0.35);
+
+      --state-moving: #fbbf24;     /* Amber */
+      --state-moving-bg: rgba(245, 158, 11, 0.08);
+      --state-moving-border: rgba(245, 158, 11, 0.35);
+
+      --state-sky: #38bdf8;        /* Sky Blue */
+      --state-sky-bg: rgba(56, 189, 248, 0.08);
+      --state-sky-border: rgba(56, 189, 248, 0.35);
+
+      --state-purple: #c084fc;     /* Violet IR */
+      --state-purple-bg: rgba(192, 132, 252, 0.08);
+      --state-purple-border: rgba(192, 132, 252, 0.35);
+
+      --theme-current: var(--state-closed);
+      --theme-bg: var(--state-closed-bg);
+      --theme-border: var(--state-closed-border);
+
+      --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'Geist Mono', 'JetBrains Mono', 'SF Mono', Consolas, monospace;
     }
 
     * {
@@ -199,410 +287,608 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     body {
-      background-color: var(--bg-primary);
-      background-image: 
-        radial-gradient(circle at 15% 15%, rgba(6, 182, 212, 0.07) 0%, transparent 45%),
-        radial-gradient(circle at 85% 85%, rgba(16, 185, 129, 0.07) 0%, transparent 45%),
-        radial-gradient(circle at 50% 50%, rgba(15, 23, 42, 0.5) 0%, transparent 100%);
+      background-color: var(--bg-canvas);
       color: var(--text-main);
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      padding: 14px;
       min-height: 100vh;
-      overflow-x: hidden;
-      padding: 24px;
       display: flex;
       flex-direction: column;
-      gap: 24px;
+      gap: 10px;
     }
 
-    /* Ambient top glow */
-    .top-glow-bar {
-      position: fixed;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 3px;
-      background: linear-gradient(90deg, #06B6D4, var(--theme-current), #3B82F6);
-      box-shadow: 0 0 16px var(--theme-current);
-      transition: background 0.5s ease, box-shadow 0.5s ease;
-      z-index: 1000;
+    /* Monospace Utility Class */
+    .mono {
+      font-family: var(--font-mono);
+      font-feature-settings: 'tnum' 1;
+      font-variant-numeric: tabular-nums;
     }
 
-    /* Header Nav */
-    header {
-      display: flex;
-      justify-content: space-between;
+    /* Compact Hard-Edged Technical Status Tag (Zero Rounded Pills) */
+    .status-tag {
+      display: inline-flex;
       align-items: center;
-      background: var(--bg-card);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border: 1px solid var(--border-subtle);
-      border-radius: 18px;
-      padding: 16px 24px;
-      box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.36);
-    }
-
-    .brand-section {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-    }
-
-    .brand-icon {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, rgba(6, 182, 212, 0.2), rgba(16, 185, 129, 0.2));
-      border: 1px solid var(--border-glow);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--theme-current);
-      transition: all 0.3s ease;
-    }
-
-    .brand-text h1 {
-      font-family: 'Outfit', sans-serif;
-      font-size: 1.35rem;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .brand-text p {
-      font-size: 0.8rem;
-      color: var(--text-muted);
+      gap: 6px;
+      padding: 2px 7px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
       letter-spacing: 0.05em;
       text-transform: uppercase;
-      font-family: 'JetBrains Mono', monospace;
-    }
-
-    .header-actions {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-    }
-
-    .pill-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 14px;
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid var(--border-subtle);
-      border-radius: 9999px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.78rem;
+      border-radius: 2px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-surface);
       color: var(--text-muted);
+      line-height: 1.25;
+      white-space: nowrap;
+      user-select: none;
+    }
+    .status-tag.tag-emerald {
+      color: var(--state-closed);
+      background: var(--state-closed-bg);
+      border-color: var(--state-closed-border);
+    }
+    .status-tag.tag-rose {
+      color: var(--state-open);
+      background: var(--state-open-bg);
+      border-color: var(--state-open-border);
+    }
+    .status-tag.tag-amber {
+      color: var(--state-moving);
+      background: var(--state-moving-bg);
+      border-color: var(--state-moving-border);
+    }
+    .status-tag.tag-cyan {
+      color: var(--state-sky);
+      background: var(--state-sky-bg);
+      border-color: var(--state-sky-border);
+    }
+    .status-tag.tag-purple {
+      color: var(--state-purple);
+      background: var(--state-purple-bg);
+      border-color: var(--state-purple-border);
+    }
+    .status-tag.tag-zinc {
+      color: var(--text-muted);
+      background: var(--bg-surface);
+      border-color: var(--border-primary);
     }
 
-    .pulse-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background-color: var(--theme-current);
-      box-shadow: 0 0 10px var(--theme-current);
-      animation: pulseAnimation 2s infinite;
+    .glyph-square {
+      display: inline-block;
+      width: 5px;
+      height: 5px;
+      background: currentColor;
+      border-radius: 1px;
+      flex-shrink: 0;
     }
 
-    @keyframes pulseAnimation {
-      0% { transform: scale(0.95); box-shadow: 0 0 0 0 var(--theme-glow); }
-      70% { transform: scale(1.1); box-shadow: 0 0 0 8px rgba(0, 0, 0, 0); }
-      100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(0, 0, 0, 0); }
-    }
-
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 8px 18px;
-      border-radius: 12px;
-      font-family: 'Inter', sans-serif;
-      font-weight: 600;
-      font-size: 0.85rem;
-      cursor: pointer;
-      border: 1px solid transparent;
-      transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-      outline: none;
-    }
-
-    .btn-primary {
-      background: linear-gradient(135deg, #1E293B, #0F172A);
-      border-color: rgba(255, 255, 255, 0.12);
-      color: var(--text-main);
-    }
-
-    .btn-primary:hover {
-      background: linear-gradient(135deg, #334155, #1E293B);
-      border-color: var(--accent-cyan);
-      box-shadow: 0 0 16px var(--accent-cyan-glow);
-      transform: translateY(-1px);
-    }
-
-    .btn-trigger {
-      background: linear-gradient(135deg, #0284C7, #0369A1);
-      color: #FFFFFF;
-      box-shadow: 0 4px 14px rgba(2, 132, 199, 0.35);
-    }
-
-    .btn-trigger:hover {
-      background: linear-gradient(135deg, #0EA5E9, #0284C7);
-      box-shadow: 0 6px 20px rgba(14, 165, 233, 0.5);
-      transform: translateY(-1px);
-    }
-
-    /* Main Grid */
-    .dashboard-grid {
-      display: grid;
-      grid-template-columns: 1fr 1.35fr;
-      gap: 24px;
-    }
-
-    @media (max-width: 1024px) {
-      .dashboard-grid {
-        grid-template-columns: 1fr;
-      }
-    }
-
-    /* Card styling */
-    .glass-card {
-      background: var(--bg-card);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border: 1px solid var(--border-subtle);
-      border-radius: 20px;
-      padding: 24px;
-      box-shadow: 0 12px 36px 0 rgba(0, 0, 0, 0.35);
-      display: flex;
-      flex-direction: column;
-      gap: 20px;
-      position: relative;
-      overflow: hidden;
-      transition: border-color 0.3s ease, box-shadow 0.3s ease;
-    }
-
-    .glass-card:hover {
-      border-color: rgba(255, 255, 255, 0.12);
-    }
-
-    .card-header {
+    /* Top Developer Bar / Header */
+    header.dev-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
+      padding: 8px 14px;
+      gap: 12px;
     }
 
-    .card-title {
-      font-family: 'Outfit', sans-serif;
-      font-size: 1.1rem;
-      font-weight: 600;
-      color: var(--text-main);
+    .dev-brand {
       display: flex;
       align-items: center;
       gap: 10px;
     }
 
-    .badge-status {
-      font-family: 'Outfit', sans-serif;
-      font-size: 0.82rem;
+    .monogram-box {
+      font-family: var(--font-mono);
+      font-size: 11px;
       font-weight: 700;
+      padding: 3px 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
+      color: var(--text-main);
       letter-spacing: 0.05em;
-      text-transform: uppercase;
-      padding: 4px 12px;
-      border-radius: 9999px;
-      background: rgba(16, 185, 129, 0.15);
-      color: var(--theme-current);
-      border: 1px solid var(--theme-current);
-      box-shadow: 0 0 12px var(--theme-glow);
-      transition: all 0.3s ease;
     }
 
-    /* Visualizer Section */
-    .visualizer-container {
+    .brand-meta {
       display: flex;
       flex-direction: column;
-      align-items: center;
-      gap: 24px;
-      padding: 10px 0;
+      gap: 1px;
     }
 
-    /* 3D Garage Door Simulation */
-    .garage-simulation-frame {
+    .brand-path {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--text-main);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .brand-path .sep {
+      color: var(--text-dark);
+    }
+
+    .brand-subline {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-dim);
+      letter-spacing: 0.04em;
+    }
+
+    .dev-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      border-radius: 2px;
+      cursor: pointer;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-surface);
+      color: var(--text-main);
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
+      line-height: 1.4;
+      outline: none;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      border-color: var(--border-active);
+      background: var(--bg-surface-hover);
+    }
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-action-primary {
+      background: #f4f4f5;
+      color: #09090b;
+      border-color: #f4f4f5;
+    }
+    .btn-action-primary:hover:not(:disabled) {
+      background: #e4e4e7;
+      border-color: #e4e4e7;
+    }
+
+    /* Metrics Grid: Visible 1px Structural Borders (Linear / Vercel pattern) */
+    .metrics-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 1px;
+      background: var(--border-primary);
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    @media (max-width: 900px) {
+      .metrics-strip {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+    @media (max-width: 520px) {
+      .metrics-strip {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .metric-cell {
+      background: var(--bg-panel);
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .metric-cell-top {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .metric-cell-val {
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-main);
+      line-height: 1.15;
+    }
+
+    .metric-cell-meta {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 2px;
+    }
+
+    .metric-line-meter {
+      height: 2px;
+      background: var(--border-secondary);
       width: 100%;
-      max-width: 380px;
-      height: 260px;
-      background: linear-gradient(180deg, #0F172A 0%, #090D1A 100%);
-      border: 3px solid #1E293B;
-      border-radius: 16px;
+      margin-top: 4px;
+      border-radius: 1px;
+      overflow: hidden;
+    }
+    .metric-line-fill {
+      height: 100%;
+      background: var(--theme-current);
+      width: 0%;
+      transition: width 0.3s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.3s ease;
+    }
+
+    /* Main Split Grid */
+    .main-workspace {
+      display: grid;
+      grid-template-columns: 1fr 1.35fr;
+      gap: 10px;
+      flex: 1;
+    }
+    @media (max-width: 1024px) {
+      .main-workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Structural Panel */
+    .dev-panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .dev-panel-header {
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-primary);
+      padding: 6px 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      min-height: 34px;
+    }
+
+    .dev-panel-title {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .dev-panel-body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+    }
+
+    /* Architectural Elevation Schematic View */
+    .schematic-viewport {
+      width: 100%;
+      height: 220px;
+      background: #050507;
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
       position: relative;
       overflow: hidden;
-      box-shadow: inset 0 10px 30px rgba(0, 0, 0, 0.7), 0 8px 24px rgba(0, 0, 0, 0.4);
+      display: flex;
     }
 
-    /* Garage Interior Background */
-    .garage-interior {
-      position: absolute;
-      inset: 0;
-      background: radial-gradient(circle at 50% 70%, #1E293B 0%, #0F172A 80%);
+    .schematic-ruler {
+      width: 76px;
+      height: 100%;
+      border-right: 1px solid var(--border-primary);
+      background: #0d0d10;
       display: flex;
       flex-direction: column;
-      justify-content: flex-end;
+      justify-content: space-between;
+      padding: 6px 8px;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: var(--text-dim);
+      user-select: none;
+      flex-shrink: 0;
+    }
+
+    .ruler-tick-row {
+      display: flex;
       align-items: center;
-      padding-bottom: 20px;
+      justify-content: space-between;
+    }
+    .ruler-tick-line {
+      width: 6px;
+      height: 1px;
+      background: var(--border-active);
     }
 
-    .car-silhouette {
-      width: 160px;
-      height: 55px;
-      opacity: 0.35;
-      fill: #38BDF8;
+    .schematic-canvas {
+      flex: 1;
+      height: 100%;
+      position: relative;
+      background-image: 
+        linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+      background-size: 20px 20px;
+      overflow: hidden;
     }
 
-    /* Garage Door Slats (Sliding Upwards) */
-    .garage-door-assembly {
+    .schematic-ceiling-bar {
       position: absolute;
       top: 0;
-      left: 12px;
-      right: 12px;
-      height: 236px;
-      transition: transform 0.6s cubic-bezier(0.2, 0.8, 0.2, 1);
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-      transform: translateY(0%);
+      left: 0;
+      right: 0;
+      height: 6px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-primary);
     }
 
-    .door-slat {
-      flex: 1;
-      background: linear-gradient(180deg, #334155 0%, #1E293B 100%);
-      border-radius: 4px;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
-      position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .door-slat::after {
-      content: '';
-      position: absolute;
-      width: 30px;
-      height: 3px;
-      background: rgba(255, 255, 255, 0.15);
-      border-radius: 2px;
-    }
-
-    /* Tracking Tag on Bottom Slat */
-    .tag-marker-sim {
-      width: 28px;
-      height: 14px;
-      background: #FFFFFF;
-      border: 2px solid #000;
-      border-radius: 2px;
-      box-shadow: 0 0 8px #FFFFFF;
-      position: absolute;
-      right: 24px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 8px;
-      font-weight: 900;
-      color: #000;
-    }
-
-    /* Floor line */
-    .door-frame-floor {
+    .schematic-floor-bar {
       position: absolute;
       bottom: 0;
       left: 0;
       right: 0;
-      height: 12px;
-      background: #111827;
-      border-top: 2px solid #374151;
+      height: 8px;
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-active);
     }
 
-    /* Circular Door Percentage Gauge */
-    .percentage-meter-wrap {
+    .bay-vehicle-silhouette {
+      position: absolute;
+      bottom: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 130px;
+      height: 42px;
+      opacity: 0.12;
+      fill: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .garage-door-assembly {
+      position: absolute;
+      top: 6px;
+      left: 14px;
+      right: 14px;
+      height: 196px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transform: translateY(0%);
+      transition: transform 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+      will-change: transform;
+    }
+
+    .door-slat {
+      flex: 1;
+      background: #19191d;
+      border: 1px solid #2e2e34;
+      border-radius: 1px;
+      position: relative;
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 28px;
-      width: 100%;
+    }
+    .door-slat::after {
+      content: '';
+      position: absolute;
+      width: 24px;
+      height: 1px;
+      background: #3f3f46;
+    }
+
+    .tag-marker-sim {
+      position: absolute;
+      right: 14px;
+      background: #ffffff;
+      color: #000000;
+      border: 1px solid #000000;
+      font-family: var(--font-mono);
+      font-size: 8px;
+      font-weight: 700;
+      padding: 1px 4px;
+      border-radius: 1px;
+      line-height: 1;
+      letter-spacing: 0.05em;
+    }
+
+    /* Spatial Telemetry Readout Strip */
+    .telemetry-summary-row {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 14px;
+      align-items: center;
+      padding: 8px 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
     }
 
     .circle-meter {
-      position: relative;
-      width: 110px;
-      height: 110px;
+      width: 68px;
+      height: 68px;
       border-radius: 50%;
-      background: conic-gradient(var(--theme-current) calc(var(--pct, 0) * 1%), rgba(255, 255, 255, 0.06) 0);
+      background: conic-gradient(var(--theme-current) calc(var(--pct, 0) * 1%), #27272a 0);
       display: flex;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 0 20px var(--theme-glow);
-      transition: background 0.4s ease, box-shadow 0.4s ease;
+      position: relative;
+      border: 1px solid var(--border-active);
+      flex-shrink: 0;
     }
-
     .circle-meter-inner {
-      width: 88px;
-      height: 88px;
+      width: 54px;
+      height: 54px;
       border-radius: 50%;
-      background: var(--bg-secondary);
+      background: var(--bg-panel);
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
     }
-
     .circle-value {
-      font-family: 'Outfit', sans-serif;
-      font-size: 1.6rem;
-      font-weight: 800;
+      font-family: var(--font-mono);
+      font-size: 17px;
+      font-weight: 700;
       color: var(--text-main);
       line-height: 1;
     }
-
     .circle-unit {
-      font-size: 0.7rem;
-      color: var(--text-muted);
-      text-transform: uppercase;
+      font-family: var(--font-mono);
+      font-size: 8px;
       font-weight: 600;
-      margin-top: 2px;
+      text-transform: uppercase;
+      color: var(--text-dim);
+      margin-top: 1px;
     }
 
     .state-details {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 3px;
     }
-
     .state-big-label {
-      font-family: 'Outfit', sans-serif;
-      font-size: 1.5rem;
-      font-weight: 700;
-      letter-spacing: -0.02em;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
       color: var(--text-main);
     }
-
     .state-subtext {
-      font-size: 0.85rem;
+      font-family: var(--font-mono);
+      font-size: 11px;
       color: var(--text-muted);
       display: flex;
       align-items: center;
       gap: 6px;
     }
 
-    /* Live Feed Card */
+    /* High-Density CV Audit Log Terminal */
+    .timeline-container {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
+      background: #050507;
+      overflow: hidden;
+    }
+
+    .timeline-table-header {
+      display: grid;
+      grid-template-columns: 74px 90px 1fr 64px;
+      gap: 8px;
+      padding: 5px 10px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-primary);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-dim);
+      user-select: none;
+    }
+
+    .timeline-list {
+      display: flex;
+      flex-direction: column;
+      max-height: 170px;
+      min-height: 170px;
+      overflow-y: auto;
+      font-family: var(--font-mono);
+    }
+    .timeline-list::-webkit-scrollbar {
+      width: 4px;
+    }
+    .timeline-list::-webkit-scrollbar-thumb {
+      background: var(--border-primary);
+    }
+
+    .timeline-item {
+      display: grid;
+      grid-template-columns: 74px 90px 1fr 64px;
+      gap: 8px;
+      align-items: center;
+      padding: 5px 10px;
+      font-size: 11px;
+      border-bottom: 1px solid var(--border-secondary);
+      line-height: 1.3;
+    }
+    .timeline-item:last-child {
+      border-bottom: none;
+    }
+    .timeline-time {
+      color: var(--text-dim);
+    }
+    .timeline-type {
+      color: var(--text-muted);
+      font-size: 10px;
+      text-transform: uppercase;
+    }
+    .timeline-msg {
+      color: var(--text-main);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .timeline-badge {
+      font-size: 9px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-surface);
+      color: var(--text-muted);
+      border-radius: 2px;
+      text-align: center;
+      text-transform: uppercase;
+    }
+
+    /* Live Video Feed (Zero Layout Shifts) */
     .feed-container {
-      position: relative;
       width: 100%;
       aspect-ratio: 16 / 9;
-      background: #000;
-      border-radius: 16px;
+      background: #000000;
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
+      position: relative;
       overflow: hidden;
-      border: 1px solid var(--border-subtle);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+      contain: layout size;
     }
 
     .feed-img {
@@ -610,391 +896,388 @@ HTML_PAGE = """<!DOCTYPE html>
       height: 100%;
       object-fit: cover;
       display: block;
-      transition: opacity 0.2s ease;
     }
 
     .feed-overlay-tag {
       position: absolute;
-      top: 12px;
-      left: 12px;
-      background: rgba(10, 15, 28, 0.8);
-      backdrop-filter: blur(8px);
-      padding: 6px 12px;
-      border-radius: 8px;
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.75rem;
+      top: 8px;
+      left: 8px;
+      z-index: 10;
+    }
+
+    .feed-overlay-ir {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 10;
+    }
+
+    .feed-meta-strip {
       display: flex;
+      justify-content: space-between;
       align-items: center;
+      padding: 6px 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
+      border-radius: 2px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-dim);
       gap: 8px;
     }
 
-    .feed-live-rec {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #EF4444;
-      box-shadow: 0 0 8px #EF4444;
-      animation: pulseAnimation 1.5s infinite;
-    }
-
-    .feed-controls {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-    }
-
-    .select-rate {
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid var(--border-subtle);
+    .tech-select {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
       color: var(--text-main);
-      padding: 6px 12px;
-      border-radius: 8px;
-      font-size: 0.8rem;
-      outline: none;
-      font-family: 'Inter', sans-serif;
-    }
-
-    /* Metrics Grid */
-    .metrics-row {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 16px;
-    }
-
-    @media (max-width: 768px) {
-      .metrics-row {
-        grid-template-columns: repeat(2, 1fr);
-      }
-    }
-
-    .metric-card {
-      background: var(--bg-card);
-      backdrop-filter: blur(12px);
-      border: 1px solid var(--border-subtle);
-      border-radius: 16px;
-      padding: 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      transition: transform 0.2s ease, border-color 0.2s ease;
-    }
-
-    .metric-card:hover {
-      transform: translateY(-2px);
-      border-color: rgba(255, 255, 255, 0.15);
-    }
-
-    .metric-header {
-      font-size: 0.78rem;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      font-weight: 600;
-      letter-spacing: 0.05em;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    .metric-value {
-      font-family: 'Outfit', sans-serif;
-      font-size: 1.5rem;
-      font-weight: 700;
-      color: var(--text-main);
-    }
-
-    .metric-footer {
-      font-size: 0.72rem;
-      color: var(--text-dark);
-      font-family: 'JetBrains Mono', monospace;
-    }
-
-    /* Event Timeline */
-    .timeline-list {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      max-height: 220px;
-      overflow-y: auto;
-      padding-right: 6px;
-    }
-
-    .timeline-list::-webkit-scrollbar {
-      width: 5px;
-    }
-    .timeline-list::-webkit-scrollbar-thumb {
-      background: rgba(255, 255, 255, 0.1);
-      border-radius: 10px;
-    }
-
-    .timeline-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 10px 14px;
-      background: rgba(255, 255, 255, 0.02);
-      border: 1px solid rgba(255, 255, 255, 0.04);
-      border-radius: 10px;
-      font-size: 0.82rem;
-    }
-
-    .timeline-left {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .timeline-time {
-      font-family: 'JetBrains Mono', monospace;
-      color: var(--text-dark);
-      font-size: 0.75rem;
-    }
-
-    .timeline-msg {
-      color: var(--text-main);
-    }
-
-    .timeline-badge {
-      font-size: 0.7rem;
-      font-weight: 600;
+      font-family: var(--font-mono);
+      font-size: 11px;
       padding: 2px 8px;
-      border-radius: 6px;
-      background: rgba(255, 255, 255, 0.06);
-      color: var(--text-muted);
+      border-radius: 2px;
+      outline: none;
+      cursor: pointer;
+    }
+    .tech-select:focus {
+      border-color: var(--border-active);
     }
   </style>
 </head>
 <body>
-  <div class="top-glow-bar" id="glowBar"></div>
+  <!-- Invisible compatibility hooks -->
+  <div id="glowBar" style="display:none;"></div>
 
-  <!-- Header -->
-  <header>
-    <div class="brand-section">
-      <div class="brand-icon">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
-          <polyline points="9 22 9 12 15 12 15 22"></polyline>
-        </svg>
-      </div>
-      <div class="brand-text">
-        <h1>GARAGE VISION <span style="font-size:0.65em; background:rgba(6,182,212,0.2); color:#38BDF8; padding:2px 8px; border-radius:6px;">LIVE</span></h1>
-        <p>Real Time Garage Tracking</p>
+  <!-- Developer Toolbar / Header -->
+  <header class="dev-header">
+    <div class="dev-brand">
+      <div class="monogram-box">GV</div>
+      <div class="brand-meta">
+        <div class="brand-path">
+          <span>GARAGE-VISION</span>
+          <span class="sep">/</span>
+          <span>CAM-01</span>
+          <span class="status-tag tag-cyan">LIVE HUD</span>
+        </div>
+        <div class="brand-subline">REAL-TIME EDGE COMPUTER VISION INFERENCE</div>
       </div>
     </div>
 
-    <div class="header-actions">
-      <div class="pill-badge">
-        <div class="pulse-dot" id="headerDot"></div>
+    <div class="dev-controls">
+      <div class="status-tag tag-emerald" id="headerTag">
+        <span class="glyph-square" id="headerDot">■</span>
         <span id="headerStatusText">CONNECTED</span>
       </div>
-      <button class="btn btn-primary" id="btnScan" onclick="forceScan()">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+
+      <button class="btn" id="btnScan" onclick="forceScan()">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
           <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
         </svg>
-        Scan Now
+        SCAN NOW
       </button>
-      <button class="btn btn-trigger" id="btnTrigger" onclick="triggerDoor()">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+
+      <button class="btn btn-action-primary" id="btnTrigger" onclick="triggerDoor()">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <rect x="3" y="3" width="18" height="18" rx="2"/>
           <circle cx="12" cy="12" r="3"/>
         </svg>
-        Operate Door
+        OPERATE DOOR
       </button>
     </div>
   </header>
 
-  <!-- Metrics Row -->
-  <div class="metrics-row">
-    <div class="metric-card">
-      <div class="metric-header">
-        <span>Door Height</span>
-        <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
+  <!-- Visible 1px Structural Borders Metrics Strip -->
+  <div class="metrics-strip">
+    <div class="metric-cell">
+      <div class="metric-cell-top">
+        <span>01 // DOOR ELEVATION</span>
+        <span class="mono">PERCENT</span>
       </div>
-      <div class="metric-value" id="valPercent">0%</div>
-      <div class="metric-footer" id="valMotion">Motion: Stationary</div>
+      <div class="metric-cell-val mono" id="valPercent">0%</div>
+      <div class="metric-line-meter">
+        <div class="metric-line-fill" id="valPercentBar"></div>
+      </div>
+      <div class="metric-cell-meta">
+        <span id="valMotion">MOTION: STATIONARY</span>
+        <span id="elevationMeta">0.0 mm</span>
+      </div>
     </div>
 
-    <div class="metric-card">
-      <div class="metric-header">
-        <span>CV Confidence</span>
-        <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+    <div class="metric-cell">
+      <div class="metric-cell-top">
+        <span>02 // CV CONFIDENCE</span>
+        <span class="mono">ACCURACY</span>
       </div>
-      <div class="metric-value" id="valConfidence">94.1%</div>
-      <div class="metric-footer" id="valTagStatus">Tracking Tag: Locked</div>
+      <div class="metric-cell-val mono" id="valConfidence">94.1%</div>
+      <div class="metric-line-meter">
+        <div class="metric-line-fill" id="confidenceBar" style="width: 94%;"></div>
+      </div>
+      <div class="metric-cell-meta">
+        <span id="valTagStatus">TAG: LOCKED</span>
+        <span>DICT_4X4_50</span>
+      </div>
     </div>
 
-    <div class="metric-card">
-      <div class="metric-header">
-        <span>Inference Latency</span>
-        <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+    <div class="metric-cell">
+      <div class="metric-cell-top">
+        <span>03 // INFERENCE LATENCY</span>
+        <span class="mono">EXECUTION</span>
       </div>
-      <div class="metric-value" id="valInference">22.4 ms</div>
-      <div class="metric-footer">Hardware: CPU Multi-scale</div>
+      <div class="metric-cell-val mono" id="valInference">22.4 ms</div>
+      <div class="metric-line-meter">
+        <div class="metric-line-fill" id="latencyBar" style="width: 22%; background:#38bdf8;"></div>
+      </div>
+      <div class="metric-cell-meta">
+        <span>HARDWARE: CPU MULTI-SCALE</span>
+        <span class="status-tag tag-cyan" style="font-size:9px; padding:1px 4px;">PASS</span>
+      </div>
     </div>
 
-    <div class="metric-card">
-      <div class="metric-header">
-        <span>Y Position Track</span>
-        <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    <div class="metric-cell">
+      <div class="metric-cell-top">
+        <span>04 // CORRIDOR Y-POS</span>
+        <span class="mono">PIXELS</span>
       </div>
-      <div class="metric-value" id="valYPos">1020 px</div>
-      <div class="metric-footer">Travel Corridor: 420-1020px</div>
+      <div class="metric-cell-val mono" id="valYPos">1020 px</div>
+      <div class="metric-line-meter">
+        <div class="metric-line-fill" id="yPosBar" style="width: 100%; background:#a1a1aa;"></div>
+      </div>
+      <div class="metric-cell-meta">
+        <span>TRAVEL: 420 - 1020 px</span>
+        <span id="yPosStatus">FLOOR (0%)</span>
+      </div>
     </div>
   </div>
 
-  <!-- Main Split Grid -->
-  <div class="dashboard-grid">
-    <!-- Left: Door Visualizer & Status -->
-    <div class="glass-card">
-      <div class="card-header">
-        <div class="card-title">
-          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
-          Door State & Telemetry
-        </div>
-        <div class="badge-status" id="badgeStatus">CLOSED</div>
-      </div>
-
-      <div class="visualizer-container">
-        <!-- 3D Door Simulation -->
-        <div class="garage-simulation-frame">
-          <div class="garage-interior">
-            <svg class="car-silhouette" viewBox="0 0 240 80">
-              <path d="M15 55 L35 25 L85 15 L160 15 L195 28 L230 45 L235 60 L220 60 C215 50 195 50 190 60 L60 60 C55 50 35 50 30 60 Z"/>
+  <!-- Main Workspace Grid -->
+  <main class="main-workspace">
+    <!-- Left Column: Spatial Geometry & Telemetry Logs -->
+    <div style="display:flex; flex-direction:column; gap:10px;">
+      <!-- Door Spatial Geometry Panel -->
+      <section class="dev-panel">
+        <div class="dev-panel-header">
+          <div class="dev-panel-title">
+            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2"/>
             </svg>
+            01 // DOOR STATE & SPATIAL GEOMETRY
           </div>
+          <div class="status-tag tag-emerald" id="badgeStatus">CLOSED</div>
+        </div>
 
-          <!-- Door Slats -->
-          <div class="garage-door-assembly" id="doorAssembly">
-            <div class="door-slat"></div>
-            <div class="door-slat"></div>
-            <div class="door-slat"></div>
-            <div class="door-slat">
-              <div class="tag-marker-sim" id="tagSim">TAG</div>
+        <div class="dev-panel-body">
+          <!-- Architectural Elevation Schematic -->
+          <div class="schematic-viewport">
+            <!-- Left Precision Ruler -->
+            <div class="schematic-ruler">
+              <div class="ruler-tick-row">
+                <span>100% (420p)</span>
+                <div class="ruler-tick-line"></div>
+              </div>
+              <div class="ruler-tick-row">
+                <span>75% (570p)</span>
+                <div class="ruler-tick-line"></div>
+              </div>
+              <div class="ruler-tick-row">
+                <span>50% (720p)</span>
+                <div class="ruler-tick-line"></div>
+              </div>
+              <div class="ruler-tick-row">
+                <span>25% (870p)</span>
+                <div class="ruler-tick-line"></div>
+              </div>
+              <div class="ruler-tick-row">
+                <span>0% (1020p)</span>
+                <div class="ruler-tick-line"></div>
+              </div>
+            </div>
+
+            <!-- Elevation Stage -->
+            <div class="schematic-canvas">
+              <div class="schematic-ceiling-bar"></div>
+              
+              <!-- Subtle Vehicle Bay Outline -->
+              <svg class="bay-vehicle-silhouette" viewBox="0 0 240 80">
+                <path d="M15 55 L35 25 L85 15 L160 15 L195 28 L230 45 L235 60 L220 60 C215 50 195 50 190 60 L60 60 C55 50 35 50 30 60 Z"/>
+              </svg>
+
+              <!-- Mechanical Slat Assembly -->
+              <div class="garage-door-assembly" id="doorAssembly">
+                <div class="door-slat"></div>
+                <div class="door-slat"></div>
+                <div class="door-slat"></div>
+                <div class="door-slat">
+                  <div class="tag-marker-sim" id="tagSim">TAG:0</div>
+                </div>
+              </div>
+
+              <div class="schematic-floor-bar"></div>
             </div>
           </div>
 
-          <div class="door-frame-floor"></div>
-        </div>
+          <!-- Digital Telemetry Gauge & State Description -->
+          <div class="telemetry-summary-row">
+            <div class="circle-meter" id="circleMeter" style="--pct: 0;">
+              <div class="circle-meter-inner">
+                <span class="circle-value mono" id="circleValue">0</span>
+                <span class="circle-unit">PCT</span>
+              </div>
+            </div>
 
-        <!-- Circular Gauge & Readout -->
-        <div class="percentage-meter-wrap">
-          <div class="circle-meter" id="circleMeter" style="--pct: 0;">
-            <div class="circle-meter-inner">
-              <span class="circle-value" id="circleValue">0</span>
-              <span class="circle-unit">percent</span>
+            <div class="state-details">
+              <div class="state-big-label mono" id="stateBigLabel">SECURED & CLOSED</div>
+              <div class="state-subtext mono">
+                <span id="motionIcon">■</span>
+                <span id="stateSubtext">Stationary at baseline floor</span>
+              </div>
             </div>
           </div>
+        </div>
+      </section>
 
-          <div class="state-details">
-            <div class="state-big-label" id="stateBigLabel">Secured & Closed</div>
-            <div class="state-subtext">
-              <span id="motionIcon">●</span>
-              <span id="stateSubtext">Stationary at baseline floor</span>
+      <!-- Real-Time CV Event Stream / Audit Log -->
+      <section class="dev-panel" style="flex:1;">
+        <div class="dev-panel-header">
+          <div class="dev-panel-title">
+            <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <polyline points="4 17 10 11 4 5"/>
+              <line x1="12" y1="19" x2="20" y2="19"/>
+            </svg>
+            02 // EVENT STREAM & AUDIT LOG
+          </div>
+          <div class="status-tag tag-zinc">LIVE TAIL</div>
+        </div>
+
+        <div class="dev-panel-body" style="padding: 10px;">
+          <div class="timeline-container">
+            <div class="timeline-table-header">
+              <span>TIME</span>
+              <span>SOURCE</span>
+              <span>AUDIT MESSAGE</span>
+              <span style="text-align:right;">STATUS</span>
+            </div>
+            <div class="timeline-list" id="timelineList">
+              <div class="timeline-item">
+                <span class="timeline-time">--:--:--</span>
+                <span class="timeline-type">SYSTEM</span>
+                <span class="timeline-msg">Initializing real-time telemetry stream...</span>
+                <span class="timeline-badge">INIT</span>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-
-      <!-- Activity Timeline -->
-      <div style="border-top: 1px solid var(--border-subtle); padding-top: 16px;">
-        <div style="font-size: 0.85rem; font-weight: 600; margin-bottom: 12px; color: var(--text-muted);">
-          Recent Vision Activity
-        </div>
-        <div class="timeline-list" id="timelineList">
-          <div class="timeline-item">
-            <div class="timeline-left">
-              <span class="timeline-time">--:--:--</span>
-              <span class="timeline-msg">Initializing live activity feed...</span>
-            </div>
-            <span class="timeline-badge">SYSTEM</span>
-          </div>
-        </div>
-      </div>
+      </section>
     </div>
 
-    <!-- Right: Live Camera Stream with HUD -->
-    <div class="glass-card">
-      <div class="card-header">
-        <div class="card-title">
-          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
-          Live Annotated Camera Feed
+    <!-- Right Column: Annotated Vision Stream & Telemetry HUD -->
+    <section class="dev-panel">
+      <div class="dev-panel-header">
+        <div class="dev-panel-title">
+          <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <polygon points="23 7 16 12 23 17 23 7"/>
+            <rect x="1" y="5" width="15" height="14" rx="2"/>
+          </svg>
+          03 // ANNOTATED VISION STREAM
         </div>
-        <div class="feed-controls">
-          <select class="select-rate" id="streamRate" onchange="changePollRate(this.value)">
-            <option value="500">Live (0.5s)</option>
-            <option value="1000" selected>Standard (1.0s)</option>
-            <option value="2500">Eco (2.5s)</option>
+
+        <div style="display:flex; align-items:center; gap:6px;">
+          <span class="mono" style="font-size:10px; color:var(--text-dim);">STREAM RATE:</span>
+          <select class="tech-select" id="streamRate" onchange="changePollRate(this.value)">
+            <option value="500">500 ms (Fast)</option>
+            <option value="1000" selected>1000 ms (Standard)</option>
+            <option value="2500">2500 ms (Eco)</option>
             <option value="0">Paused</option>
           </select>
         </div>
       </div>
 
-      <div class="feed-container">
-        <img class="feed-img" id="liveFeedImg" src="/api/snapshot" alt="Camera Stream" onerror="handleImageError(this)">
-        <div class="feed-overlay-tag">
-          <div class="feed-live-rec"></div>
-          <span>VISION HUD ACTIVE</span>
-        </div>
-        <div id="irBadge" style="display:none; position:absolute; top:12px; right:12px;
-             background:rgba(88,28,135,0.85); backdrop-filter:blur(8px);
-             padding:5px 11px; border-radius:8px; border:1px solid rgba(167,139,250,0.5);
-             font-family:'JetBrains Mono',monospace; font-size:0.72rem; color:#DDD6FE;
-             display:none; align-items:center; gap:6px;">
-          <span style="font-size:0.9em;">🌙</span>
-          <span>IR ENHANCED</span>
-        </div>
-      </div>
+      <div class="dev-panel-body">
+        <!-- Viewport Container with Zero Layout Shifts -->
+        <div class="feed-container">
+          <img class="feed-img" id="liveFeedImg" src="/api/snapshot" alt="" onerror="handleImageError(this)">
 
-      <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.75rem; color:var(--text-dark); font-family:'JetBrains Mono',monospace;">
-        <span id="lastUpdatedTime">Last sync: --</span>
-        <span id="feedModeLabel">Resolution: 2304x1296 (Corridor ROI)</span>
+          <div class="feed-overlay-tag">
+            <div class="status-tag tag-emerald">
+              <span class="glyph-square">■</span>
+              <span>VISION HUD ACTIVE</span>
+            </div>
+          </div>
+
+          <div class="feed-overlay-ir" id="irBadge" style="display:none;">
+            <div class="status-tag tag-purple">
+              <span class="glyph-square">■</span>
+              <span>🌙 IR ENHANCED</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Telemetry Diagnostic Sub-Strip -->
+        <div class="feed-meta-strip">
+          <span id="lastUpdatedTime">SYNC: --</span>
+          <span id="feedModeLabel">RES: 2304x1296 (CORRIDOR ROI)</span>
+          <span id="feedTransport">TRANSPORT: WEBSOCKET</span>
+          <span id="feedFrameCounter">FRAME: #0</span>
+        </div>
       </div>
-    </div>
-  </div>
+    </section>
+  </main>
 
   <script>
     let pollInterval = 1000;
     let pollTimer = null;
     let isFetching = false;
+    let isBufferingImage = false;
+    let ws = null;
+    let wsReconnectTimeout = null;
 
-    // Theme color updating based on state
+    // Theme state updates (Flat, sharp technical palette)
     function updateTheme(status, percent) {
       const root = document.documentElement;
-      let color = '#10B981';
-      let glow = 'rgba(16, 185, 129, 0.35)';
+      let color = 'var(--state-closed)';
+      let bg = 'var(--state-closed-bg)';
+      let border = 'var(--state-closed-border)';
 
       if (status === 'CLOSED' || percent <= 3) {
-        color = '#10B981'; // Emerald
-        glow = 'rgba(16, 185, 129, 0.35)';
+        color = 'var(--state-closed)';
+        bg = 'var(--state-closed-bg)';
+        border = 'var(--state-closed-border)';
       } else if (status === 'OPEN' || percent >= 95) {
-        color = '#EF4444'; // Crimson
-        glow = 'rgba(239, 68, 68, 0.35)';
+        color = 'var(--state-open)';
+        bg = 'var(--state-open-bg)';
+        border = 'var(--state-open-border)';
       } else {
-        color = '#F59E0B'; // Amber
-        glow = 'rgba(245, 158, 11, 0.35)';
+        color = 'var(--state-moving)';
+        bg = 'var(--state-moving-bg)';
+        border = 'var(--state-moving-border)';
       }
 
       root.style.setProperty('--theme-current', color);
-      root.style.setProperty('--theme-glow', glow);
+      root.style.setProperty('--theme-bg', bg);
+      root.style.setProperty('--theme-border', border);
     }
 
-    async function fetchStatus() {
-      if (isFetching) return;
-      isFetching = true;
-      try {
-        const res = await fetch('/api/status?t=' + Date.now());
-        if (!res.ok) throw new Error('Network error: ' + res.status);
-        const data = await res.json();
-        renderDashboard(data);
-      } catch (err) {
-        console.warn('Status fetch error:', err);
-        document.getElementById('headerStatusText').innerText = 'OFFLINE';
-      } finally {
-        isFetching = false;
-      }
+    // Double-buffered frame loader: Swaps image only after new frame finishes decoding to prevent blanking & shifts
+    function refreshCameraImage() {
+      if (isBufferingImage) return;
+      isBufferingImage = true;
+
+      const img = document.getElementById('liveFeedImg');
+      const buffer = new Image();
+      const targetSrc = '/api/snapshot?t=' + Date.now();
+
+      buffer.onload = () => {
+        img.src = targetSrc;
+        isBufferingImage = false;
+      };
+      buffer.onerror = () => {
+        isBufferingImage = false;
+      };
+      buffer.src = targetSrc;
     }
 
+    function handleImageError(img) {
+      img.style.opacity = '0.5';
+    }
+
+    // Render incoming state onto high-density dashboard
     function renderDashboard(data) {
       const status = data.status || 'CLOSED';
       const pct = data.open_percent || 0;
@@ -1007,93 +1290,199 @@ HTML_PAGE = """<!DOCTYPE html>
 
       // Top metrics
       document.getElementById('valPercent').innerText = pct + '%';
+      const pctBar = document.getElementById('valPercentBar');
+      if (pctBar) pctBar.style.width = pct + '%';
+
       document.getElementById('valConfidence').innerText = conf.toFixed(1) + '%';
+      const confBar = document.getElementById('confidenceBar');
+      if (confBar) confBar.style.width = Math.min(100, Math.max(0, conf)) + '%';
+
       document.getElementById('valInference').innerText = inf.toFixed(1) + ' ms';
       document.getElementById('valYPos').innerText = y;
-      document.getElementById('valMotion').innerText = 'Motion: ' + motion.toUpperCase();
-      document.getElementById('valTagStatus').innerText = data.tag_detected ? 'Tracking Tag: Locked' : 'Tag Lifted beyond corridor';
+      document.getElementById('valMotion').innerText = 'MOTION: ' + motion.toUpperCase();
+      document.getElementById('valTagStatus').innerText = data.tag_detected ? 'TAG: LOCKED' : 'TAG: UNLOCKED';
 
-      // Badge status
+      const elevationMeta = document.getElementById('elevationMeta');
+      if (elevationMeta) {
+        elevationMeta.innerText = ((pct / 100.0) * 2100).toFixed(0) + ' mm';
+      }
+
+      const yPosStatus = document.getElementById('yPosStatus');
+      if (yPosStatus) {
+        yPosStatus.innerText = data.tag_detected ? `CORRIDOR (${pct}%)` : 'LIFTED PAST ROI';
+      }
+
+      // Status Badge (Hard-edged technical tag)
       const badge = document.getElementById('badgeStatus');
       badge.innerText = status;
+      if (status === 'CLOSED') {
+        badge.className = 'status-tag tag-emerald';
+      } else if (status === 'OPEN') {
+        badge.className = 'status-tag tag-rose';
+      } else {
+        badge.className = 'status-tag tag-amber';
+      }
 
-      // Circle meter
+      // Circular Dial & Telemetry
       const meter = document.getElementById('circleMeter');
-      meter.style.setProperty('--pct', pct);
+      if (meter) meter.style.setProperty('--pct', pct);
       document.getElementById('circleValue').innerText = pct;
 
-      // Big label
       const bigLabel = document.getElementById('stateBigLabel');
       const subtext = document.getElementById('stateSubtext');
       const motionIcon = document.getElementById('motionIcon');
 
       if (status === 'CLOSED') {
-        bigLabel.innerText = 'Secured & Closed';
+        bigLabel.innerText = 'SECURED & CLOSED';
         subtext.innerText = 'Stationary at baseline floor';
-        motionIcon.innerText = '●';
+        motionIcon.innerText = '■';
       } else if (status === 'OPEN') {
-        bigLabel.innerText = 'Fully Open (100%)';
-        subtext.innerText = 'Door resting at top ceiling curve';
+        bigLabel.innerText = 'FULLY OPEN (100%)';
+        subtext.innerText = 'Door resting at ceiling boundary';
         motionIcon.innerText = '▲';
       } else {
-        bigLabel.innerText = `Partially Open (${pct}%)`;
-        subtext.innerText = motion === 'opening' ? 'Door is rising upwards' : (motion === 'closing' ? 'Door is descending' : 'Door stopped mid-travel');
-        motionIcon.innerText = motion === 'opening' ? '▲' : (motion === 'closing' ? '▼' : '●');
+        bigLabel.innerText = `PARTIALLY OPEN (${pct}%)`;
+        subtext.innerText = motion === 'opening' ? 'Door rising upwards' : (motion === 'closing' ? 'Door descending' : 'Door stopped mid-travel');
+        motionIcon.innerText = motion === 'opening' ? '▲' : (motion === 'closing' ? '▼' : '■');
       }
 
-      // Simulation door translateY: 0% closed, -78% open
+      // Door schematic translateY (0% closed -> 78% lifted)
       const simAssembly = document.getElementById('doorAssembly');
-      const liftAmount = (pct / 100.0) * 78;
-      simAssembly.style.transform = `translateY(-${liftAmount}%)`;
+      if (simAssembly) {
+        const liftAmount = (pct / 100.0) * 78;
+        simAssembly.style.transform = `translateY(-${liftAmount}%)`;
+      }
 
-      // Header status
-      document.getElementById('headerStatusText').innerText = 'CONNECTED';
-
-      // Last updated
+      // Sync & Frame Metadata
       if (data.last_updated) {
         const dt = new Date(data.last_updated);
-        document.getElementById('lastUpdatedTime').innerText = 'Last sync: ' + dt.toLocaleTimeString();
+        document.getElementById('lastUpdatedTime').innerText = 'SYNC: ' + dt.toLocaleTimeString();
+      }
+      const frameEl = document.getElementById('feedFrameCounter');
+      if (frameEl) {
+        frameEl.innerText = 'FRAME: #' + (data.frame_id || 0);
       }
 
-      // Timeline events
+      // Activity Timeline (Table/Terminal format)
       if (data.events && data.events.length > 0) {
         const list = document.getElementById('timelineList');
         list.innerHTML = data.events.map(ev => `
           <div class="timeline-item">
-            <div class="timeline-left">
-              <span class="timeline-time">${ev.time}</span>
-              <span class="timeline-msg">${ev.message}</span>
-            </div>
-            <span class="timeline-badge">${ev.status || 'EVENT'}</span>
+            <span class="timeline-time">${ev.time}</span>
+            <span class="timeline-type">${(ev.type || 'EVENT').toUpperCase()}</span>
+            <span class="timeline-msg">${ev.message}</span>
+            <span class="timeline-badge">${ev.status || 'LOG'}</span>
           </div>
         `).join('');
       }
 
-      // IR badge + feed mode label
+      // IR badge + mode label
       const irBadge = document.getElementById('irBadge');
       const feedModeLabel = document.getElementById('feedModeLabel');
       if (data.lowlight) {
-        irBadge.style.display = 'flex';
-        feedModeLabel.innerText = '🌙 Low-Light Enhanced · 2304x1296';
-        feedModeLabel.style.color = '#A78BFA';
+        irBadge.style.display = 'block';
+        feedModeLabel.innerText = '🌙 IR ENHANCED · 2304x1296';
+        feedModeLabel.style.color = 'var(--state-purple)';
       } else {
         irBadge.style.display = 'none';
-        feedModeLabel.innerText = 'Resolution: 2304x1296 (Corridor ROI)';
+        feedModeLabel.innerText = 'RES: 2304x1296 (CORRIDOR ROI)';
         feedModeLabel.style.color = '';
       }
 
-      // Refresh camera image
+      // Frame refresh
       refreshCameraImage();
     }
 
-    function refreshCameraImage() {
-      const img = document.getElementById('liveFeedImg');
-      img.src = '/api/snapshot?t=' + Date.now();
+    // Polling fallback
+    async function fetchStatus() {
+      if (isFetching) return;
+      isFetching = true;
+      try {
+        const res = await fetch('/api/status?t=' + Date.now());
+        if (!res.ok) throw new Error('Network error: ' + res.status);
+        const data = await res.json();
+        renderDashboard(data);
+      } catch (err) {
+        console.warn('Status fetch error:', err);
+        const headerTag = document.getElementById('headerTag');
+        const headerText = document.getElementById('headerStatusText');
+        if (headerTag && headerText) {
+          headerTag.className = 'status-tag tag-rose';
+          headerText.innerText = 'OFFLINE';
+        }
+      } finally {
+        isFetching = false;
+      }
     }
 
-    function handleImageError(img) {
-      // Avoid broken image display
-      img.style.opacity = '0.5';
+    // Native WebSocket connection with auto-reconnect
+    function initWebSocket() {
+      if (wsReconnectTimeout) {
+        clearTimeout(wsReconnectTimeout);
+        wsReconnectTimeout = null;
+      }
+
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${location.host}/api/ws`;
+
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch (e) {
+        console.warn('WebSocket init exception:', e);
+        fallbackToPolling();
+        return;
+      }
+
+      ws.onopen = () => {
+        const headerTag = document.getElementById('headerTag');
+        const headerText = document.getElementById('headerStatusText');
+        const transportEl = document.getElementById('feedTransport');
+        if (headerTag && headerText) {
+          headerTag.className = 'status-tag tag-emerald';
+          headerText.innerText = 'WS CONNECTED';
+        }
+        if (transportEl) {
+          transportEl.innerText = 'TRANSPORT: WEBSOCKET';
+        }
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          renderDashboard(data);
+        } catch (e) {
+          console.error('WebSocket parse error:', e);
+        }
+      };
+
+      ws.onerror = (err) => {
+        // Handled in onclose
+      };
+
+      ws.onclose = () => {
+        const headerTag = document.getElementById('headerTag');
+        const headerText = document.getElementById('headerStatusText');
+        const transportEl = document.getElementById('feedTransport');
+        if (headerTag && headerText) {
+          headerTag.className = 'status-tag tag-amber';
+          headerText.innerText = 'POLLING ACTIVE';
+        }
+        if (transportEl) {
+          transportEl.innerText = 'TRANSPORT: HTTP FALLBACK';
+        }
+
+        // Try reconnecting after 3 seconds
+        wsReconnectTimeout = setTimeout(initWebSocket, 3000);
+      };
+    }
+
+    function fallbackToPolling() {
+      const headerTag = document.getElementById('headerTag');
+      const headerText = document.getElementById('headerStatusText');
+      if (headerTag && headerText) {
+        headerTag.className = 'status-tag tag-amber';
+        headerText.innerText = 'POLLING ACTIVE';
+      }
     }
 
     function changePollRate(rateStr) {
@@ -1108,7 +1497,7 @@ HTML_PAGE = """<!DOCTYPE html>
     async function forceScan() {
       const btn = document.getElementById('btnScan');
       const originalText = btn.innerHTML;
-      btn.innerText = 'Scanning...';
+      btn.innerText = 'SCANNING...';
       btn.disabled = true;
       try {
         await fetch('/api/scan', { method: 'POST' });
@@ -1122,10 +1511,10 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function triggerDoor() {
-      if (!confirm('Operate the garage door?')) return;
+      if (!confirm('Operate the garage door actuator?')) return;
       const btn = document.getElementById('btnTrigger');
       const originalText = btn.innerHTML;
-      btn.innerText = 'Triggering...';
+      btn.innerText = 'TRIGGERING...';
       btn.disabled = true;
       try {
         const res = await fetch('/api/trigger', { method: 'POST' });
@@ -1140,8 +1529,9 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
-    // Initialize loop
+    // Startup lifecycle
     fetchStatus();
+    initWebSocket();
     pollTimer = setInterval(fetchStatus, pollInterval);
   </script>
 </body>
@@ -1186,6 +1576,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(HTML_PAGE.encode("utf-8"))
 
+        elif path == "/api/ws":
+            self.handle_websocket()
+
         elif path == "/api/status":
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/json")
@@ -1213,6 +1606,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
 
+            if not jpeg_bytes:
+                jpeg_bytes = generate_standby_frame()
+
             if jpeg_bytes:
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "image/jpeg")
@@ -1226,6 +1622,80 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
 
         else:
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def handle_websocket(self):
+        """RFC 6455 WebSocket handshake and real-time event pump."""
+        ws_key = self.headers.get("Sec-WebSocket-Key")
+        if not ws_key:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Missing Sec-WebSocket-Key")
+            return
+
+        guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        accept = base64.b64encode(hashlib.sha1((ws_key + guid).encode("utf-8")).digest()).decode("utf-8")
+
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+
+        sock = self.request
+        sock.setblocking(True)
+        GLOBAL_STATE.add_ws_client(sock)
+
+        # Immediately send current state snapshot over WebSocket
+        try:
+            initial_msg = json.dumps(GLOBAL_STATE.get_status_dict())
+            sock.sendall(make_ws_frame(initial_msg))
+        except Exception:
+            GLOBAL_STATE.remove_ws_client(sock)
+            return
+
+        try:
+            while True:
+                header = sock.recv(2)
+                if not header or len(header) < 2:
+                    break
+                b1, b2 = header[0], header[1]
+                opcode = b1 & 0x0F
+                if opcode == 0x8:  # Close frame
+                    try:
+                        sock.sendall(bytes([0x88, 0x00]))
+                    except Exception:
+                        pass
+                    break
+                masked = bool(b2 & 0x80)
+                pay_len = b2 & 0x7F
+                if pay_len == 126:
+                    ext = sock.recv(2)
+                    if len(ext) < 2:
+                        break
+                    pay_len = int.from_bytes(ext, "big")
+                elif pay_len == 127:
+                    ext = sock.recv(8)
+                    if len(ext) < 8:
+                        break
+                    pay_len = int.from_bytes(ext, "big")
+
+                mask_key = sock.recv(4) if masked else None
+                payload = bytearray()
+                while len(payload) < pay_len:
+                    chunk = sock.recv(min(pay_len - len(payload), 4096))
+                    if not chunk:
+                        break
+                    payload.extend(chunk)
+
+                if masked and mask_key:
+                    for i in range(len(payload)):
+                        payload[i] ^= mask_key[i % 4]
+
+                if opcode == 0x9:  # Ping -> reply Pong
+                    pong = bytes([0x8A, len(payload)]) + payload
+                    sock.sendall(pong)
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError):
+            pass
+        finally:
+            GLOBAL_STATE.remove_ws_client(sock)
 
     def do_POST(self):
         parsed = urlparse(self.path)
