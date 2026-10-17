@@ -4,11 +4,12 @@
 #
 # This configuration provides:
 # 1. Garage Door Cover (real-time 0-100% position, visual state, fast polling on trigger)
-# 2. Trigger Scan on Demand (button)
-# 3. Calibrate Camera - Closed Baseline (button)
-# 4. Calibrate Camera - Open Limit (button)
-# 5. Disable Door Status Tracking (switch - dawn false alarm override / maintenance)
-# 6. Polling Interval Sensor (live monitoring of adaptive idle vs moving rate)
+# 2. Garage Door Slider Companion Cover (for Apple Home 0-100% vertical slider tile)
+# 3. Trigger Scan on Demand (button)
+# 4. Calibrate Camera - Closed Baseline (button)
+# 5. Calibrate Camera - Open Limit (button)
+# 6. Disable Door Status Tracking (switch - dawn false alarm override / maintenance)
+# 7. Polling Interval Sensor (live monitoring of adaptive idle vs moving rate)
 #
 # Note: The OpenCV MQTT bridge (ha_mqtt.py) also publishes MQTT Discovery topics
 # automatically. Adding these template entities gives you full local control,
@@ -97,6 +98,52 @@ template:
           - action: button.press
             target:
               entity_id: button.garage_smart_garage_garage_door_trigger
+
+      # =========================================================================
+      # 1b. COMPANION COVER FOR APPLE HOME (0-100% Vertical Interactive Slider)
+      # =========================================================================
+      # Apple Home app restricts 'device_class: garage' to a binary open/closed
+      # tile without an elevation slider. Exposing this companion entity with
+      # 'device_class: shutter' enables the native 0-100% vertical slider in iOS
+      # Apple Home, while delegating all commands and states to the primary door!
+      # =========================================================================
+      - name: "Garage Door Slider"
+        device_class: shutter
+        unique_id: smart_garage_template_cover_apple_slider
+
+        # Synchronize visual state with the primary garage door
+        state: >-
+          {{ states('cover.garage_door') }}
+
+        # Live 0% - 100% position slider from Camera Vision
+        position: >-
+          {{ states('sensor.garage_camera_door_position') | int(0) }}
+
+        # Set cover position action: allows dragging the vertical slider in Apple Home
+        set_cover_position:
+          - action: cover.set_cover_position
+            target:
+              entity_id: cover.garage_door
+            data:
+              position: "{{ position }}"
+
+        # Forward Open action to primary cover
+        open_cover:
+          - action: cover.open_cover
+            target:
+              entity_id: cover.garage_door
+
+        # Forward Close action to primary cover
+        close_cover:
+          - action: cover.close_cover
+            target:
+              entity_id: cover.garage_door
+
+        # Forward Stop action to primary cover
+        stop_cover:
+          - action: cover.stop_cover
+            target:
+              entity_id: cover.garage_door
 
   # =========================================================================
   # 2. ACTION BUTTONS: SCAN ON DEMAND & CALIBRATION
@@ -229,3 +276,21 @@ template:
 #   garage_camera_enable_status:
 #     url: "http://<GARAGE_IP>:8080/api/status/enable"
 #     method: POST
+#
+# =============================================================================
+# APPLE HOME / HOMEKIT CONFIGURATION NOTE
+# =============================================================================
+# Why a companion 'Garage Door Slider' entity?
+# Apple HomeKit restricts 'device_class: garage' to binary open/close button tiles
+# without displaying vertical percentage elevation sliders in iOS Home app.
+# By defining 'cover.garage_door_slider' with 'device_class: shutter', HomeKit
+# renders a native, full 0-100% vertical slider card in Apple Home.
+#
+# How to enable in Apple Home:
+# 1. In Home Assistant, go to Settings -> Devices & Services -> Apple HomeKit.
+# 2. Under your HomeKit Bridge / Accessory settings, ensure:
+#    - 'cover.garage_door' (Keep included: gives CarPlay garage prompt & Siri door control)
+#    - 'cover.garage_door_slider' (Add: gives 0-100% interactive slider tile in Apple Home)
+# 3. In Apple Home app on your iPhone/iPad/Mac, 'Garage Door Slider' will show
+#    up with the live 0-100% level and draggable vertical slider!
+

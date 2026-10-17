@@ -216,6 +216,7 @@ class HomeAssistantMQTTBridge:
                 self.commanded_state = "opening"
                 self.commanded_until = time.time() + 5.0
                 self.current_state = "opening"
+                self.stationary_count = 0
                 self.client.publish(STATE_TOPIC, payload="opening", qos=0, retain=True)
                 if self.enable_web:
                     GLOBAL_STATE.motion = "opening"
@@ -225,6 +226,7 @@ class HomeAssistantMQTTBridge:
                 self.commanded_state = "closing"
                 self.commanded_until = time.time() + 5.0
                 self.current_state = "closing"
+                self.stationary_count = 0
                 self.client.publish(STATE_TOPIC, payload="closing", qos=0, retain=True)
                 if self.enable_web:
                     GLOBAL_STATE.motion = "closing"
@@ -233,6 +235,8 @@ class HomeAssistantMQTTBridge:
             elif payload == "STOP":
                 self.commanded_state = None
                 self.commanded_until = 0.0
+                self.stationary_count = 4
+                self.current_state = "open" if self.current_pct > 3 else "closed"
 
             if topic == COMMAND_TOPIC:
                 if payload == "OPEN":
@@ -675,42 +679,91 @@ class HomeAssistantMQTTBridge:
                 inf_ms = res["inference_ms"]
                 self.current_pct = pct
 
-                # Determine dynamic motion state with jitter deadband
+                # Determine dynamic motion state with jitter deadband and directional hysteresis
                 if self.last_pct is None:
                     motion = "stationary"
-                    if pct <= 3:
-                        ha_state = "closed"
-                    elif pct >= 95:
-                        ha_state = "open"
-                    else:
-                        ha_state = "open"
+                    ha_state = "closed" if pct <= 3 else "open"
+                    self.stationary_count = 0
                 else:
                     diff = pct - self.last_pct
-                    if diff > 1:
-                        motion = "opening"
-                        ha_state = "opening"
+
+                    # 1. Terminal boundaries (reached floor or ceiling)
+                    if pct <= 3 and self.current_state != "opening" and self.commanded_state != "opening":
+                        motion = "stationary"
+                        ha_state = "closed"
                         self.stationary_count = 0
-                        self.commanded_state = None  # optical tracking confirmed movement
-                    elif diff < -1:
-                        motion = "closing"
-                        ha_state = "closing"
+                        self.commanded_state = None
+                    elif pct >= 95 and self.current_state != "closing" and self.commanded_state != "closing":
+                        motion = "stationary"
+                        ha_state = "open"
                         self.stationary_count = 0
-                        self.commanded_state = None  # optical tracking confirmed movement
+                        self.commanded_state = None
+
+                    # 2. Command hold during motor startup delay
+                    elif self.commanded_state and time.time() < self.commanded_until:
+                        motion = self.commanded_state
+                        ha_state = self.commanded_state
+                        self.stationary_count = 0
+
+                    # 3. In-flight directional hysteresis (prevents single-frame jitter from flipping state)
+                    elif self.current_state == "closing":
+                        if diff > 1:
+                            # Reversal detected: door was commanded or tripped to open
+                            motion = "opening"
+                            ha_state = "opening"
+                            self.stationary_count = 0
+                        elif diff < 0:
+                            # Actively moving downward
+                            motion = "closing"
+                            ha_state = "closing"
+                            self.stationary_count = 0
+                        else:
+                            # Diff >= 0 (paused or minor sensor jitter): hold closing state
+                            self.stationary_count += 1
+                            if self.stationary_count < 4:
+                                motion = "closing"
+                                ha_state = "closing"
+                            else:
+                                # Truly stopped mid-travel for >= 4 frames (~3.2s)
+                                motion = "stationary"
+                                ha_state = "open"
+
+                    elif self.current_state == "opening":
+                        if diff < -1:
+                            # Reversal detected: door was commanded or tripped to close
+                            motion = "closing"
+                            ha_state = "closing"
+                            self.stationary_count = 0
+                        elif diff > 0:
+                            # Actively moving upward
+                            motion = "opening"
+                            ha_state = "opening"
+                            self.stationary_count = 0
+                        else:
+                            # Diff <= 0 (paused or minor sensor jitter): hold opening state
+                            self.stationary_count += 1
+                            if self.stationary_count < 4:
+                                motion = "opening"
+                                ha_state = "opening"
+                            else:
+                                # Truly stopped mid-travel for >= 4 frames (~3.2s)
+                                motion = "stationary"
+                                ha_state = "open"
+
+                    # 4. Stationary at rest: deadband of +/-1 to prevent idle noise triggers
                     else:
-                        # Stationary optically: if a command was recently issued, hold the commanded state during motor startup
-                        if self.commanded_state and time.time() < self.commanded_until:
-                            motion = self.commanded_state
-                            ha_state = self.commanded_state
+                        if diff > 1:
+                            motion = "opening"
+                            ha_state = "opening"
+                            self.stationary_count = 0
+                        elif diff < -1:
+                            motion = "closing"
+                            ha_state = "closing"
                             self.stationary_count = 0
                         else:
                             motion = "stationary"
                             self.stationary_count += 1
-                            if pct <= 3:
-                                ha_state = "closed"
-                            elif pct >= 95:
-                                ha_state = "open"
-                            else:
-                                ha_state = "open"
+                            ha_state = "closed" if pct <= 3 else "open"
 
                 # If door status is disabled (e.g. dawn false trigger override), lock state to closed
                 if GLOBAL_STATE.status_disabled:
@@ -725,7 +778,7 @@ class HomeAssistantMQTTBridge:
                 is_fast_mode = (
                     (time.time() < self.fast_polling_until)
                     or (motion != "stationary")
-                    or (self.stationary_count < 3)
+                    or (self.stationary_count < 4)
                 )
                 sleep_time = MOVING_INTERVAL if is_fast_mode else IDLE_INTERVAL
                 mode_str = f"MOVING ({sleep_time:.1f}s)" if is_fast_mode else f"IDLE ({sleep_time:.1f}s)"

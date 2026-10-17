@@ -214,7 +214,10 @@ class DashboardState:
                 self.is_open = False
                 self.motion = "disabled"
             else:
-                self.status = detection.get("status", self.status)
+                if motion in ["opening", "closing"]:
+                    self.status = motion.upper()
+                else:
+                    self.status = detection.get("status", self.status)
                 self.open_percent = int(detection.get("open_percent", self.open_percent))
                 self.is_closed = bool(detection.get("is_closed", self.open_percent <= 3))
                 self.is_open = bool(detection.get("is_open", self.open_percent >= 95))
