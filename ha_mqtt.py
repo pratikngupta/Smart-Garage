@@ -149,6 +149,8 @@ class HomeAssistantMQTTBridge:
         self.current_state = "closed"
         self.current_pct = 0
         self.stationary_count = 0
+        self.commanded_state: Optional[str] = None
+        self.commanded_until = 0.0
 
     def trigger_fast_polling(self, duration: float = TRIGGER_FAST_POLL_DURATION):
         """Switches immediately to POLL_INTERVAL_MOVING mode for duration seconds and wakes up loop."""
@@ -208,6 +210,29 @@ class HomeAssistantMQTTBridge:
 
             # When the garage door button is pressed, immediately switch to POLL_INTERVAL_MOVING mode!
             self.trigger_fast_polling()
+
+            # Set commanded state immediately so Home Assistant UI does not snap back during motor startup delay
+            if payload in ["OPEN", "OPENING"]:
+                self.commanded_state = "opening"
+                self.commanded_until = time.time() + 5.0
+                self.current_state = "opening"
+                self.client.publish(STATE_TOPIC, payload="opening", qos=0, retain=True)
+                if self.enable_web:
+                    GLOBAL_STATE.motion = "opening"
+                    GLOBAL_STATE.status = "OPENING"
+                    GLOBAL_STATE.broadcast_ws()
+            elif payload in ["CLOSE", "CLOSING"]:
+                self.commanded_state = "closing"
+                self.commanded_until = time.time() + 5.0
+                self.current_state = "closing"
+                self.client.publish(STATE_TOPIC, payload="closing", qos=0, retain=True)
+                if self.enable_web:
+                    GLOBAL_STATE.motion = "closing"
+                    GLOBAL_STATE.status = "CLOSING"
+                    GLOBAL_STATE.broadcast_ws()
+            elif payload == "STOP":
+                self.commanded_state = None
+                self.commanded_until = 0.0
 
             if topic == COMMAND_TOPIC:
                 if payload == "OPEN":
@@ -665,17 +690,27 @@ class HomeAssistantMQTTBridge:
                         motion = "opening"
                         ha_state = "opening"
                         self.stationary_count = 0
+                        self.commanded_state = None  # optical tracking confirmed movement
                     elif diff < -1:
                         motion = "closing"
                         ha_state = "closing"
                         self.stationary_count = 0
+                        self.commanded_state = None  # optical tracking confirmed movement
                     else:
-                        motion = "stationary"
-                        self.stationary_count += 1
-                        if pct <= 3:
-                            ha_state = "closed"
+                        # Stationary optically: if a command was recently issued, hold the commanded state during motor startup
+                        if self.commanded_state and time.time() < self.commanded_until:
+                            motion = self.commanded_state
+                            ha_state = self.commanded_state
+                            self.stationary_count = 0
                         else:
-                            ha_state = "open"
+                            motion = "stationary"
+                            self.stationary_count += 1
+                            if pct <= 3:
+                                ha_state = "closed"
+                            elif pct >= 95:
+                                ha_state = "open"
+                            else:
+                                ha_state = "open"
 
                 # If door status is disabled (e.g. dawn false trigger override), lock state to closed
                 if GLOBAL_STATE.status_disabled:

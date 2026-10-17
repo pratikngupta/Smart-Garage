@@ -25,11 +25,39 @@ template:
 
         # Real-time state from Camera Vision (closed, open, opening, closing)
         state: >-
-          {{ states('cover.garage_camera_vision') | default('closed') }}
+          {% set cv = states('cover.garage_camera_vision') %}
+          {% set pos = states('sensor.garage_camera_door_position') | int(0) %}
+          {% if cv in ['opening', 'closing'] %}
+            {{ cv }}
+          {% elif pos <= 3 %}
+            closed
+          {% elif pos >= 95 %}
+            open
+          {% else %}
+            open
+          {% endif %}
 
         # Exact 0% - 100% position slider from Camera Vision
         position: >-
           {{ states('sensor.garage_camera_door_position') | int(0) }}
+
+        # Set cover position action: allows dragging/tapping the position slider in Home Assistant
+        set_cover_position:
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ position > (states('sensor.garage_camera_door_position') | int(0)) }}"
+                sequence:
+                  - action: cover.open_cover
+                    target:
+                      entity_id: cover.garage_door
+              - conditions:
+                  - condition: template
+                    value_template: "{{ position < (states('sensor.garage_camera_door_position') | int(0)) }}"
+                sequence:
+                  - action: cover.close_cover
+                    target:
+                      entity_id: cover.garage_door
 
         # Open action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
         open_cover:
