@@ -101,6 +101,10 @@ class DashboardState:
         self.ha_configured = False
         self.fast_polling_until = 0.0
         self.wake_event = threading.Event()
+        self.poll_interval_idle = float(os.environ.get("POLL_INTERVAL_IDLE", "3.0"))
+        self.poll_interval_moving = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))
+        self.current_poll_interval = self.poll_interval_idle
+        self.polling_mode = "idle"
         self.on_trigger_callbacks: List[Any] = []
         self.ws_clients: List[WebSocket] = []
         self.ws_lock = threading.Lock()
@@ -138,6 +142,8 @@ class DashboardState:
     def trigger_fast_polling(self, duration: float = 30.0):
         with self.lock:
             self.fast_polling_until = max(self.fast_polling_until, time.time() + duration)
+            self.current_poll_interval = self.poll_interval_moving
+            self.polling_mode = "moving"
             self.events.insert(
                 0,
                 {
@@ -194,6 +200,8 @@ class DashboardState:
         detection: Dict[str, Any],
         motion: str = "stationary",
         jpeg_bytes: Optional[bytes] = None,
+        poll_interval: Optional[float] = None,
+        polling_mode: Optional[str] = None,
     ):
         with self.lock:
             prev_status = self.status
@@ -211,6 +219,20 @@ class DashboardState:
                 self.is_closed = bool(detection.get("is_closed", self.open_percent <= 3))
                 self.is_open = bool(detection.get("is_open", self.open_percent >= 95))
                 self.motion = motion
+
+            if poll_interval is not None:
+                self.current_poll_interval = float(poll_interval)
+            else:
+                now_ts = time.time()
+                is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
+                self.current_poll_interval = self.poll_interval_moving if is_fast else self.poll_interval_idle
+
+            if polling_mode is not None:
+                self.polling_mode = polling_mode
+            else:
+                now_ts = time.time()
+                is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
+                self.polling_mode = "moving" if is_fast else "idle"
 
             self.confidence = (
                 float(detection.get("confidence", 0.0)) * 100.0
@@ -256,6 +278,8 @@ class DashboardState:
             now_ts = time.time()
             is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
             rem = max(0, int(self.fast_polling_until - now_ts))
+            current_interval = self.poll_interval_moving if is_fast else self.poll_interval_idle
+            mode = "moving" if is_fast else "idle"
             return {
                 "status": "DISABLED" if self.status_disabled else self.status,
                 "status_disabled": self.status_disabled,
@@ -272,6 +296,10 @@ class DashboardState:
                 "motion": self.motion,
                 "is_fast_mode": is_fast,
                 "fast_remaining_sec": rem,
+                "poll_interval_idle": round(self.poll_interval_idle, 2),
+                "poll_interval_moving": round(self.poll_interval_moving, 2),
+                "current_poll_interval": round(current_interval, 2),
+                "polling_mode": mode,
                 "last_updated": self.last_updated,
                 "frame_id": self.frame_id,
                 "events": self.events[:20],
@@ -605,6 +633,8 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
 
     idle_interval = float(os.environ.get("POLL_INTERVAL_IDLE", str(poll_interval)))
     moving_interval = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))
+    GLOBAL_STATE.poll_interval_idle = idle_interval
+    GLOBAL_STATE.poll_interval_moving = moving_interval
 
     while True:
         try:
@@ -628,8 +658,17 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
                     motion = "closing"
             last_pct = pct
 
+            is_fast = (time.time() < GLOBAL_STATE.fast_polling_until) or (motion != "stationary")
+            sleep_time = moving_interval if is_fast else idle_interval
+
             img_bytes = temp_annotated.read_bytes() if temp_annotated.exists() else None
-            GLOBAL_STATE.update(res, motion=motion, jpeg_bytes=img_bytes)
+            GLOBAL_STATE.update(
+                res,
+                motion=motion,
+                jpeg_bytes=img_bytes,
+                poll_interval=sleep_time,
+                polling_mode="moving" if is_fast else "idle",
+            )
         except Exception:
             _SMOOTHER.reset()
             sample = Path("snapshots/snapshot_20261004_141957.jpg")
@@ -637,7 +676,7 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
                 try:
                     res = detect_garage_status(sample, annotate=True, output_annotated_path=temp_annotated)
                     img_bytes = temp_annotated.read_bytes() if temp_annotated.exists() else None
-                    GLOBAL_STATE.update(res, motion="stationary", jpeg_bytes=img_bytes)
+                    GLOBAL_STATE.update(res, motion="stationary", jpeg_bytes=img_bytes, poll_interval=idle_interval, polling_mode="idle")
                 except Exception:
                     pass
 

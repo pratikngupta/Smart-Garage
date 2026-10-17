@@ -197,7 +197,7 @@
 /* 2. Structured Metrics Grid */
 .metrics-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 1px;
   background-color: var(--border-base);
   border: 1px solid var(--border-base);
@@ -205,13 +205,19 @@
   overflow: hidden;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1120px) {
+  .metrics-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
   .metrics-grid {
     grid-template-columns: repeat(2, 1fr);
   }
 }
 
-@media (max-width: 560px) {
+@media (max-width: 480px) {
   .metrics-grid {
     grid-template-columns: 1fr;
   }
@@ -223,6 +229,34 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.metric-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.metric-mode-pill {
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 1px 6px;
+  border-radius: 2px;
+  line-height: 1.2;
+}
+
+.pill-idle {
+  background-color: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-base);
+}
+
+.pill-fast {
+  background-color: rgba(16, 185, 129, 0.15);
+  color: var(--status-emerald);
+  border: 1px solid rgba(16, 185, 129, 0.35);
 }
 
 .metric-label {
@@ -259,6 +293,14 @@
   transition: width 0.3s ease;
 }
 
+.metric-bar-fast {
+  background-color: var(--status-emerald);
+}
+
+.metric-bar-idle {
+  background-color: var(--text-secondary);
+}
+
 .metric-bar-latency {
   background-color: var(--text-secondary);
 }
@@ -271,6 +313,13 @@
   font-size: 11px;
   color: var(--text-tertiary);
   margin-top: 2px;
+}
+
+.poll-badge-mode {
+  color: var(--text-tertiary);
+  font-size: 10px;
+  font-weight: 400;
+  margin-left: 2px;
 }
 
 /* 3. Main Workspace Split Grid */

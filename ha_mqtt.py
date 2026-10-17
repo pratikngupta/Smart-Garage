@@ -30,10 +30,18 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(line_buffering=True)
 
 import cv2
+import numpy as np
 import paho.mqtt.client as mqtt
 import requests
 
-from detector import detect_garage_status, DetectionSmoother
+from detector import (
+    _ARUCO_DETECTOR,
+    ARUCO_TARGET_ID,
+    detect_garage_status,
+    DetectionSmoother,
+    load_calibration,
+    save_calibration,
+)
 
 from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 from web_dashboard import GLOBAL_STATE, start_web_server
@@ -60,6 +68,13 @@ STATE_TOPIC = f"{BASE_TOPIC}/door/state"
 POSITION_TOPIC = f"{BASE_TOPIC}/door/position"
 COMMAND_TOPIC = f"{BASE_TOPIC}/door/set"
 TRIGGER_TOPIC = f"{BASE_TOPIC}/trigger"
+SCAN_TOPIC = f"{BASE_TOPIC}/scan"
+CALIBRATE_CLOSED_TOPIC = f"{BASE_TOPIC}/calibrate/closed"
+CALIBRATE_OPEN_TOPIC = f"{BASE_TOPIC}/calibrate/open"
+CALIBRATE_RESULT_TOPIC = f"{BASE_TOPIC}/calibrate/result"
+STATUS_DISABLED_SET_TOPIC = f"{BASE_TOPIC}/status_disabled/set"
+STATUS_DISABLED_STATE_TOPIC = f"{BASE_TOPIC}/status_disabled/state"
+POLL_INTERVAL_TOPIC = f"{BASE_TOPIC}/door/poll_interval"
 ATTRIBUTES_TOPIC = f"{BASE_TOPIC}/door/attributes"
 CONFIDENCE_TOPIC = f"{BASE_TOPIC}/door/confidence"
 INFERENCE_TOPIC = f"{BASE_TOPIC}/door/inference_ms"
@@ -105,6 +120,12 @@ class HomeAssistantMQTTBridge:
         self.wake_event = threading.Event()
         self._smoother = DetectionSmoother(miss_threshold=4)
 
+        # Set configured polling frequencies on GLOBAL_STATE for web dashboard
+        GLOBAL_STATE.poll_interval_idle = IDLE_INTERVAL
+        GLOBAL_STATE.poll_interval_moving = MOVING_INTERVAL
+        GLOBAL_STATE.current_poll_interval = IDLE_INTERVAL
+        GLOBAL_STATE.polling_mode = "idle"
+
         # Connect web dashboard trigger button to fast polling
         GLOBAL_STATE.register_trigger_callback(self.trigger_fast_polling)
         GLOBAL_STATE.ha_configured = bool(self.ha_url and self.ha_token)
@@ -138,11 +159,23 @@ class HomeAssistantMQTTBridge:
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         print(f"Connected to MQTT broker (rc: {rc})")
-        # Subscribe to command & trigger topics from HA
+        # Subscribe to command, trigger, scan, calibrate, and status topics from HA
         client.subscribe(COMMAND_TOPIC, qos=1)
         client.subscribe(TRIGGER_TOPIC, qos=1)
         client.subscribe(f"{BASE_TOPIC}/door/trigger", qos=1)
+        client.subscribe(SCAN_TOPIC, qos=1)
+        client.subscribe(CALIBRATE_CLOSED_TOPIC, qos=1)
+        client.subscribe(CALIBRATE_OPEN_TOPIC, qos=1)
+        client.subscribe(STATUS_DISABLED_SET_TOPIC, qos=1)
+
         client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
+        client.publish(
+            STATUS_DISABLED_STATE_TOPIC,
+            payload="ON" if GLOBAL_STATE.status_disabled else "OFF",
+            qos=1,
+            retain=True,
+        )
+        client.publish(POLL_INTERVAL_TOPIC, payload=f"{IDLE_INTERVAL:.1f}", qos=0, retain=True)
         self.publish_discovery()
 
     def _on_message(self, client, userdata, msg):
@@ -151,6 +184,27 @@ class HomeAssistantMQTTBridge:
             topic = msg.topic
             payload = msg.payload.decode("utf-8").strip().upper()
             print(f"Received MQTT command on '{topic}': '{payload}' (current door state: {self.current_state}, {self.current_pct}%)", flush=True)
+
+            if topic == SCAN_TOPIC:
+                print("[*] Scan on demand triggered via MQTT. Waking loop...", flush=True)
+                self.wake_event.set()
+                return
+
+            if topic == CALIBRATE_CLOSED_TOPIC:
+                print("[*] Calibrate CLOSED triggered via MQTT.", flush=True)
+                self.handle_calibrate_closed()
+                return
+
+            if topic == CALIBRATE_OPEN_TOPIC:
+                print("[*] Calibrate OPEN triggered via MQTT.", flush=True)
+                self.handle_calibrate_open()
+                return
+
+            if topic == STATUS_DISABLED_SET_TOPIC:
+                disabled = payload in ["ON", "TRUE", "1", "DISABLE", "DISABLED"]
+                print(f"[*] Status disabled = {disabled} requested via MQTT.", flush=True)
+                self.handle_status_disabled(disabled)
+                return
 
             # When the garage door button is pressed, immediately switch to POLL_INTERVAL_MOVING mode!
             self.trigger_fast_polling()
@@ -173,6 +227,133 @@ class HomeAssistantMQTTBridge:
                 print(f"[*] Button trigger notification received on {topic}. Fast tracking active.", flush=True)
         except Exception as e:
             print(f"Error processing command {msg.payload}: {e}", file=sys.stderr)
+
+    def handle_calibrate_closed(self):
+        """Captures frame, detects ArUco marker, updates closed baseline and corridor."""
+        try:
+            img_path = take_snapshot(
+                base_url=self.webhook_url,
+                output_dir="snapshots",
+                custom_filename="ha_live.jpg",
+                timeout=5,
+            )
+            img = cv2.imread(str(img_path))
+            if img is None or _ARUCO_DETECTOR is None:
+                err_msg = "Camera snapshot read error during calibration"
+                print(f"[!] {err_msg}", file=sys.stderr)
+                self.client.publish(
+                    CALIBRATE_RESULT_TOPIC,
+                    json.dumps({"success": False, "error": err_msg, "action": "calibrate_closed"}),
+                    qos=1,
+                )
+                return
+
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+            if ids is None or len(ids) == 0:
+                err_msg = "No ArUco marker ID 0 found in frame for closed calibration"
+                print(f"[!] {err_msg}", file=sys.stderr)
+                self.client.publish(
+                    CALIBRATE_RESULT_TOPIC,
+                    json.dumps({"success": False, "error": err_msg, "action": "calibrate_closed"}),
+                    qos=1,
+                )
+                return
+
+            h_img, w_img = img.shape[:2]
+            c = corners[0][0]
+            cx = int(round(float(np.mean(c[:, 0]))))
+            cy = int(round(float(np.mean(c[:, 1]))))
+            tag_w = int(round(float(np.max(c[:, 0]) - np.min(c[:, 0]))))
+
+            margin_px = max(250, int(tag_w * 4.0))
+            x_min = max(0.05, round((cx - margin_px) / float(w_img), 3))
+            x_max = min(0.95, round((cx + margin_px) / float(w_img), 3))
+            y_max = min(0.98, round((cy + int(tag_w * 1.5)) / float(h_img), 3))
+
+            updates = {
+                "reference_resolution": [w_img, h_img],
+                "y_closed": cy,
+                "corridor_x_min_ratio": x_min,
+                "corridor_x_max_ratio": x_max,
+                "corridor_y_max_ratio": y_max,
+                "door_frame_left": max(50, cx - int(tag_w * 8.0)),
+                "door_frame_right": min(w_img - 50, cx + int(tag_w * 8.0)),
+                "door_frame_floor": min(h_img - 20, cy + int(tag_w * 1.5)),
+            }
+            new_calib = save_calibration(updates)
+            self._smoother.reset()
+            print(f"[✓] Calibrated CLOSED baseline at Y={cy}px (corridor X: {x_min}-{x_max})", flush=True)
+
+            self.client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": True, "action": "calibrate_closed", "y_closed": cy, "corridor_x": [x_min, x_max]}),
+                qos=1,
+            )
+            self.wake_event.set()
+        except Exception as err:
+            print(f"[!] Error during closed calibration: {err}", file=sys.stderr)
+            self.client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": False, "error": str(err), "action": "calibrate_closed"}),
+                qos=1,
+            )
+
+    def handle_calibrate_open(self):
+        """Captures frame, detects ArUco marker or calculates ceiling limit, updates open baseline."""
+        try:
+            img_path = take_snapshot(
+                base_url=self.webhook_url,
+                output_dir="snapshots",
+                custom_filename="ha_live.jpg",
+                timeout=5,
+            )
+            img = cv2.imread(str(img_path))
+            calib = load_calibration()
+            y_closed = calib.get("y_closed", 796)
+
+            y_open = max(180, int(y_closed - 550))
+            if img is not None and _ARUCO_DETECTOR is not None:
+                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+                if ids is not None and len(ids) > 0:
+                    c = corners[0][0]
+                    y_open = int(round(float(np.mean(c[:, 1]))))
+
+            updates = {
+                "y_open": y_open,
+                "corridor_y_min_ratio": max(0.05, round(y_open / 1296.0 - 0.05, 3)),
+                "door_frame_header": y_open,
+            }
+            new_calib = save_calibration(updates)
+            self._smoother.reset()
+            print(f"[✓] Calibrated OPEN limit at Y={y_open}px (travel: {y_closed - y_open}px)", flush=True)
+
+            self.client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": True, "action": "calibrate_open", "y_open": y_open}),
+                qos=1,
+            )
+            self.wake_event.set()
+        except Exception as err:
+            print(f"[!] Error during open calibration: {err}", file=sys.stderr)
+            self.client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": False, "error": str(err), "action": "calibrate_open"}),
+                qos=1,
+            )
+
+    def handle_status_disabled(self, disabled: bool):
+        """Sets status_disabled state, saves to calibration.json, and publishes MQTT state."""
+        try:
+            GLOBAL_STATE.set_status_disabled(disabled)
+            save_calibration({"status_disabled": disabled})
+            state_str = "ON" if disabled else "OFF"
+            self.client.publish(STATUS_DISABLED_STATE_TOPIC, payload=state_str, qos=1, retain=True)
+            print(f"[✓] Door status tracking disabled = {disabled} ({state_str})", flush=True)
+            self.wake_event.set()
+        except Exception as err:
+            print(f"[!] Error setting status_disabled: {err}", file=sys.stderr)
 
     def trigger_garage_button(self):
         """Triggers the garage door button in Home Assistant if configured."""
@@ -328,6 +509,102 @@ class HomeAssistantMQTTBridge:
                 retain=True,
             )
 
+        # 6. Button Entity -> button.garage_camera_scan_now
+        scan_button_config = {
+            "name": "Garage Camera Scan Now",
+            "unique_id": "garage_camera_scan_now_button",
+            "object_id": "garage_camera_scan_now",
+            "command_topic": SCAN_TOPIC,
+            "payload_press": "SCAN",
+            "icon": "mdi:camera-retake-outline",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/button/garage_camera/scan/config",
+            json.dumps(scan_button_config),
+            qos=1,
+            retain=True,
+        )
+
+        # 7. Button Entity -> button.garage_camera_calibrate_closed
+        cal_closed_config = {
+            "name": "Garage Camera Calibrate Closed",
+            "unique_id": "garage_camera_calibrate_closed_button",
+            "object_id": "garage_camera_calibrate_closed",
+            "command_topic": CALIBRATE_CLOSED_TOPIC,
+            "payload_press": "CALIBRATE",
+            "icon": "mdi:camera-metering-spot",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/button/garage_camera/calibrate_closed/config",
+            json.dumps(cal_closed_config),
+            qos=1,
+            retain=True,
+        )
+
+        # 8. Button Entity -> button.garage_camera_calibrate_open
+        cal_open_config = {
+            "name": "Garage Camera Calibrate Open",
+            "unique_id": "garage_camera_calibrate_open_button",
+            "object_id": "garage_camera_calibrate_open",
+            "command_topic": CALIBRATE_OPEN_TOPIC,
+            "payload_press": "CALIBRATE",
+            "icon": "mdi:arrow-up-bold-box-outline",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/button/garage_camera/calibrate_open/config",
+            json.dumps(cal_open_config),
+            qos=1,
+            retain=True,
+        )
+
+        # 9. Switch Entity -> switch.garage_camera_disable_status
+        disable_switch_config = {
+            "name": "Garage Camera Disable Status",
+            "unique_id": "garage_camera_disable_status_switch",
+            "object_id": "garage_camera_disable_status",
+            "command_topic": STATUS_DISABLED_SET_TOPIC,
+            "state_topic": STATUS_DISABLED_STATE_TOPIC,
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "state_on": "ON",
+            "state_off": "OFF",
+            "icon": "mdi:eye-off-outline",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/switch/garage_camera/disable_status/config",
+            json.dumps(disable_switch_config),
+            qos=1,
+            retain=True,
+        )
+
+        # 10. Sensor Entity -> sensor.garage_camera_polling_interval
+        poll_sensor_config = {
+            "name": "Garage Camera Polling Interval",
+            "unique_id": "garage_camera_door_polling_interval",
+            "object_id": "garage_camera_polling_interval",
+            "state_topic": POLL_INTERVAL_TOPIC,
+            "unit_of_measurement": "s",
+            "state_class": "measurement",
+            "entity_category": "diagnostic",
+            "icon": "mdi:timer-sand",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/sensor/garage_camera/polling_interval/config",
+            json.dumps(poll_sensor_config),
+            qos=1,
+            retain=True,
+        )
+
         print("Home Assistant MQTT discovery published.", flush=True)
 
     def run(self):
@@ -409,11 +686,21 @@ class HomeAssistantMQTTBridge:
                 self.last_pct = pct
                 self.current_state = ha_state
 
+                # Check if in fast MOVING mode (due to motion, or recently pressed button)
+                is_fast_mode = (
+                    (time.time() < self.fast_polling_until)
+                    or (motion != "stationary")
+                    or (self.stationary_count < 3)
+                )
+                sleep_time = MOVING_INTERVAL if is_fast_mode else IDLE_INTERVAL
+                mode_str = f"MOVING ({sleep_time:.1f}s)" if is_fast_mode else f"IDLE ({sleep_time:.1f}s)"
+
                 # Publish states to MQTT
                 self.client.publish(STATE_TOPIC, payload=ha_state, qos=0, retain=True)
                 self.client.publish(POSITION_TOPIC, payload=str(pct), qos=0, retain=True)
                 self.client.publish(CONFIDENCE_TOPIC, payload=f"{conf:.1f}", qos=0, retain=True)
                 self.client.publish(INFERENCE_TOPIC, payload=f"{inf_ms:.1f}", qos=0, retain=True)
+                self.client.publish(POLL_INTERVAL_TOPIC, payload=f"{sleep_time:.1f}", qos=0, retain=True)
 
                 # Publish JSON attributes
                 attrs = {
@@ -425,6 +712,10 @@ class HomeAssistantMQTTBridge:
                     "tag_detected": res["tag_detected"],
                     "y_position": res["y_pos"],
                     "status_disabled": GLOBAL_STATE.status_disabled,
+                    "polling_interval_sec": round(sleep_time, 2),
+                    "polling_mode": "moving" if is_fast_mode else "idle",
+                    "poll_interval_idle": IDLE_INTERVAL,
+                    "poll_interval_moving": MOVING_INTERVAL,
                 }
                 self.client.publish(ATTRIBUTES_TOPIC, json.dumps(attrs), qos=0, retain=True)
 
@@ -437,22 +728,19 @@ class HomeAssistantMQTTBridge:
                     except Exception as e:
                         print(f"Error reading camera frame: {e}", file=sys.stderr)
 
-                # Update Live Webview Dashboard
+                # Update Live Webview Dashboard with current polling mode and frequency
                 if self.enable_web:
-                    GLOBAL_STATE.update(res, motion=motion, jpeg_bytes=img_bytes)
+                    GLOBAL_STATE.update(
+                        res,
+                        motion=motion,
+                        jpeg_bytes=img_bytes,
+                        poll_interval=sleep_time,
+                        polling_mode="moving" if is_fast_mode else "idle",
+                    )
 
                 # Publish to HA MQTT camera entity
                 if self.publish_camera and img_bytes:
                     self.client.publish(IMAGE_TOPIC, payload=img_bytes, qos=0, retain=False)
-
-                # Check if in fast MOVING mode (due to motion, or recently pressed button)
-                is_fast_mode = (
-                    (time.time() < self.fast_polling_until)
-                    or (motion != "stationary")
-                    or (self.stationary_count < 3)
-                )
-                sleep_time = MOVING_INTERVAL if is_fast_mode else IDLE_INTERVAL
-                mode_str = f"MOVING ({sleep_time:.1f}s)" if is_fast_mode else f"IDLE ({sleep_time:.1f}s)"
 
                 # Console log
                 bar_len = 20

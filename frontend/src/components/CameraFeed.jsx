@@ -58,6 +58,12 @@ export function CameraFeed({ data }) {
             <span className="font-mono feed-footer-val">{data.inference_ms?.toFixed(1) || '0.0'} ms</span>
           </div>
           <div className="feed-footer-item">
+            <span className="feed-footer-label">Polling</span>
+            <span className="font-mono feed-footer-val">
+              {(data.current_poll_interval ?? (data.is_fast_mode ? (data.poll_interval_moving ?? 0.8) : (data.poll_interval_idle ?? 3.0))).toFixed(1)}s
+            </span>
+          </div>
+          <div className="feed-footer-item">
             <span className="feed-footer-label">Resolution</span>
             <span className="font-mono feed-footer-val">2304×1296</span>
           </div>

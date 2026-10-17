@@ -22,6 +22,10 @@ const INITIAL_STATE = {
   ],
   lowlight: false,
   status_disabled: false,
+  poll_interval_idle: 3.0,
+  poll_interval_moving: 0.8,
+  current_poll_interval: 3.0,
+  polling_mode: 'idle',
 };
 
 export function useTelemetry() {

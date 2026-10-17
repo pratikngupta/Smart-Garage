@@ -1,25 +1,37 @@
-# Home Assistant Template Cover Configuration
+# Home Assistant Template Configuration for Smart Garage Camera Vision
 # Place this inside your Home Assistant configuration.yaml (under 'template:')
-# or in your packages / templates folder.
+# or in your packages / templates folder (e.g. /config/packages/smart_garage.yaml).
 #
-# This completely replaces the unreliable physical binary sensors with
-# the OpenCV Camera Vision tracker (0-100% real-time position + visual states).
+# This configuration provides:
+# 1. Garage Door Cover (real-time 0-100% position, visual state, fast polling on trigger)
+# 2. Trigger Scan on Demand (button)
+# 3. Calibrate Camera - Closed Baseline (button)
+# 4. Calibrate Camera - Open Limit (button)
+# 5. Disable Door Status Tracking (switch - dawn false alarm override / maintenance)
+# 6. Polling Interval Sensor (live monitoring of adaptive idle vs moving rate)
+#
+# Note: The OpenCV MQTT bridge (ha_mqtt.py) also publishes MQTT Discovery topics
+# automatically. Adding these template entities gives you full local control,
+# customizable automations, and immediate dashboard cards.
 
 template:
+  # =========================================================================
+  # 1. TEMPLATE COVER (Main Garage Door Control & State)
+  # =========================================================================
   - cover:
       - name: "Garage Door"
         device_class: garage
         unique_id: smart_garage_template_cover_primary
 
-        # 1. Real-time state from Camera Vision (closed, open, opening, closing)
+        # Real-time state from Camera Vision (closed, open, opening, closing)
         state: >-
           {{ states('cover.garage_camera_vision') | default('closed') }}
 
-        # 2. Exact 0% - 100% position slider from Camera Vision
+        # Exact 0% - 100% position slider from Camera Vision
         position: >-
           {{ states('sensor.garage_camera_door_position') | int(0) }}
 
-        # 3. Open action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
+        # Open action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
         open_cover:
           - condition: template
             value_template: >-
@@ -32,7 +44,7 @@ template:
             target:
               entity_id: button.garage_smart_garage_garage_door_trigger
 
-        # 4. Close action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
+        # Close action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
         close_cover:
           - condition: template
             value_template: >-
@@ -45,7 +57,7 @@ template:
             target:
               entity_id: button.garage_smart_garage_garage_door_trigger
 
-        # 5. Stop action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
+        # Stop action: notifies camera tracker to switch to fast MOVING polling mode instantly, then presses button
         stop_cover:
           - condition: template
             value_template: >-
@@ -57,3 +69,135 @@ template:
           - action: button.press
             target:
               entity_id: button.garage_smart_garage_garage_door_trigger
+
+  # =========================================================================
+  # 2. ACTION BUTTONS: SCAN ON DEMAND & CALIBRATION
+  # =========================================================================
+  - button:
+      # Trigger an immediate camera capture & OpenCV ArUco scan
+      - name: "Garage Camera Scan on Demand"
+        unique_id: smart_garage_scan_on_demand_button
+        icon: mdi:camera-retake-outline
+        press:
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/scan"
+              payload: "SCAN"
+
+      # Calibrate CLOSED baseline: Captures snapshot, detects ArUco marker, and auto-tunes corridor
+      - name: "Garage Camera Calibrate Closed"
+        unique_id: smart_garage_calibrate_closed_button
+        icon: mdi:camera-metering-spot
+        press:
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/calibrate/closed"
+              payload: "CALIBRATE"
+
+      # Calibrate OPEN limit: Captures snapshot and sets top ceiling travel limit
+      - name: "Garage Camera Calibrate Open"
+        unique_id: smart_garage_calibrate_open_button
+        icon: mdi:arrow-up-bold-box-outline
+        press:
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/calibrate/open"
+              payload: "CALIBRATE"
+
+  # =========================================================================
+  # 3. SWITCH: DISABLE DOOR STATUS TRACKING (DAWN / MAINTENANCE OVERRIDE)
+  # =========================================================================
+  - switch:
+      # When turned ON, status tracking is disabled and locked to CLOSED to prevent false alarms
+      - name: "Garage Camera Disable Status"
+        unique_id: smart_garage_disable_status_switch
+        icon: mdi:eye-off-outline
+        state: >-
+          {{ is_state('switch.garage_camera_disable_status', 'on')
+             or is_state_attr('cover.garage_camera_vision', 'status_disabled', true)
+             or is_state('cover.garage_camera_vision', 'disabled') }}
+        turn_on:
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/status_disabled/set"
+              payload: "ON"
+        turn_off:
+          - action: mqtt.publish
+            data:
+              topic: "garage_camera/status_disabled/set"
+              payload: "OFF"
+
+  # =========================================================================
+  # 4. SENSOR: LIVE POLLING FREQUENCY
+  # =========================================================================
+  - sensor:
+      - name: "Garage Camera Polling Interval"
+        unique_id: smart_garage_polling_interval_sensor
+        icon: mdi:timer-sand
+        unit_of_measurement: "s"
+        state_class: measurement
+        state: >-
+          {{ state_attr('cover.garage_camera_vision', 'polling_interval_sec')
+             | default(states('sensor.garage_camera_polling_interval'), true)
+             | default(3.0) }}
+        attributes:
+          mode: >-
+            {{ state_attr('cover.garage_camera_vision', 'polling_mode') | default('idle') }}
+          idle_interval_sec: >-
+            {{ state_attr('cover.garage_camera_vision', 'poll_interval_idle') | default(3.0) }}
+          moving_interval_sec: >-
+            {{ state_attr('cover.garage_camera_vision', 'poll_interval_moving') | default(0.8) }}
+
+# =============================================================================
+# EXAMPLE HOME ASSISTANT LOVELACE DASHBOARD CARD
+# =============================================================================
+# You can add the following YAML to your Lovelace dashboard (Entities or Tile card):
+#
+# type: entities
+# title: Garage Door & Camera Vision
+# show_header_toggle: false
+# entities:
+#   - entity: cover.garage_door
+#     name: Garage Door
+#   - entity: sensor.garage_camera_door_position
+#     name: Elevation Position
+#   - entity: sensor.garage_camera_polling_interval
+#     name: Polling Frequency
+#   - type: divider
+#   - entity: button.garage_camera_scan_on_demand
+#     name: Trigger Scan Now
+#     icon: mdi:camera-retake
+#   - entity: button.garage_camera_calibrate_closed
+#     name: Calibrate Closed (Tag at Floor)
+#     icon: mdi:camera-metering-spot
+#   - entity: button.garage_camera_calibrate_open
+#     name: Calibrate Open (Door at Ceiling)
+#     icon: mdi:arrow-up-bold-box-outline
+#   - entity: switch.garage_camera_disable_status
+#     name: Disable Status (Dawn Override)
+#     icon: mdi:eye-off-outline
+#   - type: divider
+#   - entity: camera.garage_camera_annotated
+#     name: Annotated Vision Feed
+#
+# =============================================================================
+# ALTERNATIVE HTTP REST COMMAND CONFIGURATION (IF NOT USING MQTT ACTIONS)
+# =============================================================================
+# If you prefer REST over MQTT, you can also define these in configuration.yaml:
+#
+# rest_command:
+#   garage_camera_scan:
+#     url: "http://<GARAGE_IP>:8080/api/scan"
+#     method: POST
+#   garage_camera_calibrate_closed:
+#     url: "http://<GARAGE_IP>:8080/api/calibration/capture-closed"
+#     method: POST
+#   garage_camera_calibrate_open:
+#     url: "http://<GARAGE_IP>:8080/api/calibration/capture-open"
+#     method: POST
+#   garage_camera_disable_status:
+#     url: "http://<GARAGE_IP>:8080/api/status/disable"
+#     method: POST
+#   garage_camera_enable_status:
+#     url: "http://<GARAGE_IP>:8080/api/status/enable"
+#     method: POST

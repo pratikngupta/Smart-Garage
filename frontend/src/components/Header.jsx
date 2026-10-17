@@ -8,6 +8,7 @@ export function Header({
   onScan,
   onOperate,
   onToggleStatusDisabled,
+  data = {},
 }) {
   const isClosed = status === 'CLOSED';
   const isOpen = status === 'OPEN';
@@ -26,6 +27,11 @@ export function Header({
     statusBadgeClass = 'badge-amber';
   }
 
+  const idlePoll = data.poll_interval_idle ?? 3.0;
+  const movingPoll = data.poll_interval_moving ?? 0.8;
+  const currentPoll = data.current_poll_interval ?? (data.is_fast_mode ? movingPoll : idlePoll);
+  const isMoving = data.polling_mode === 'moving' || data.is_fast_mode;
+
   return (
     <header className="header-bar">
       <div className="header-left">
@@ -38,6 +44,17 @@ export function Header({
           </div>
           <div className={`status-badge ${statusBadgeClass}`}>
             <span>{statusText}</span>
+          </div>
+          <div
+            className="indicator-badge"
+            title={`Adaptive Polling: Idle = ${idlePoll.toFixed(1)}s, Moving = ${movingPoll.toFixed(1)}s`}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="12" cy="12" r="10" />
+              <polyline points="12 6 12 12 16 14" />
+            </svg>
+            <span className="font-mono">{currentPoll.toFixed(1)}s</span>
+            <span className="poll-badge-mode">({isMoving ? 'moving' : 'idle'})</span>
           </div>
         </div>
       </div>

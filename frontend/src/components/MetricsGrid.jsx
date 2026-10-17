@@ -7,6 +7,11 @@ export function MetricsGrid({ data }) {
   const yPos = data.y_pos;
   const motion = data.motion || 'stationary';
 
+  const idlePoll = data.poll_interval_idle ?? 3.0;
+  const movingPoll = data.poll_interval_moving ?? 0.8;
+  const currentPoll = data.current_poll_interval ?? (data.is_fast_mode ? movingPoll : idlePoll);
+  const isMovingMode = data.polling_mode === 'moving' || data.is_fast_mode || (motion !== 'stationary' && motion !== 'disabled');
+
   let motionLabel = 'Stationary at baseline floor';
   if (motion === 'opening') motionLabel = 'Rising upwards';
   else if (motion === 'closing') motionLabel = 'Descending';
@@ -26,6 +31,29 @@ export function MetricsGrid({ data }) {
           />
         </div>
         <span className="metric-subtext">{motionLabel}</span>
+      </div>
+
+      <div className="metric-cell">
+        <div className="metric-header-row">
+          <span className="metric-label">Polling frequency</span>
+          <span className={`metric-mode-pill ${isMovingMode ? 'pill-fast' : 'pill-idle'}`}>
+            {isMovingMode ? 'Moving' : 'Idle'}
+          </span>
+        </div>
+        <div className="metric-value-row">
+          <span className="metric-value font-mono">{currentPoll.toFixed(1)}s</span>
+        </div>
+        <div className="metric-bar-track">
+          <div
+            className={`metric-bar-fill ${isMovingMode ? 'metric-bar-fast' : 'metric-bar-idle'}`}
+            style={{
+              width: `${Math.min(100, Math.max(20, (1 / Math.max(0.2, currentPoll)) * 32))}%`,
+            }}
+          />
+        </div>
+        <span className="metric-subtext">
+          Idle: {idlePoll.toFixed(1)}s · Moving: {movingPoll.toFixed(1)}s
+        </span>
       </div>
 
       <div className="metric-cell">

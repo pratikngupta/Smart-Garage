@@ -31,6 +31,7 @@ export default function App() {
         onScan={scanNow}
         onOperate={operateDoor}
         onToggleStatusDisabled={() => toggleStatusDisabled()}
+        data={data}
       />
 
       {data.status_disabled && (
