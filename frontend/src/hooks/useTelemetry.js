@@ -21,6 +21,7 @@ const INITIAL_STATE = {
     },
   ],
   lowlight: false,
+  status_disabled: false,
 };
 
 export function useTelemetry() {
@@ -140,12 +141,39 @@ export function useTelemetry() {
     }
   };
 
+  const [isTogglingStatus, setIsTogglingStatus] = useState(false);
+
+  const toggleStatusDisabled = async (forceValue) => {
+    if (isTogglingStatus) return;
+    setIsTogglingStatus(true);
+    try {
+      const target = forceValue !== undefined ? forceValue : !data.status_disabled;
+      const res = await fetch('/api/status/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ disabled: target }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json.status) {
+          applyData(json.status);
+        }
+      }
+    } catch (e) {
+      console.error('Failed to toggle status disabled state', e);
+    } finally {
+      setIsTogglingStatus(false);
+    }
+  };
+
   return {
     data,
     connected,
     isScanning,
     isOperating,
+    isTogglingStatus,
     scanNow,
     operateDoor,
+    toggleStatusDisabled,
   };
 }

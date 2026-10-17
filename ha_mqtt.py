@@ -400,6 +400,12 @@ class HomeAssistantMQTTBridge:
                         else:
                             ha_state = "open"
 
+                # If door status is disabled (e.g. dawn false trigger override), lock state to closed
+                if GLOBAL_STATE.status_disabled:
+                    ha_state = "closed"
+                    pct = 0
+                    motion = "disabled"
+
                 self.last_pct = pct
                 self.current_state = ha_state
 
@@ -418,6 +424,7 @@ class HomeAssistantMQTTBridge:
                     "inference_ms": inf_ms,
                     "tag_detected": res["tag_detected"],
                     "y_position": res["y_pos"],
+                    "status_disabled": GLOBAL_STATE.status_disabled,
                 }
                 self.client.publish(ATTRIBUTES_TOPIC, json.dumps(attrs), qos=0, retain=True)
 

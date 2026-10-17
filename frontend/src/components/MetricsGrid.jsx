@@ -66,10 +66,26 @@ export function MetricsGrid({ data }) {
         <div className="metric-bar-track">
           <div
             className="metric-bar-fill metric-bar-neutral"
-            style={{ width: `${yPos ? Math.min(100, Math.max(0, ((yPos - 420) / 600) * 100)) : 0}%` }}
+            style={{
+              width: `${
+                yPos !== null
+                  ? Math.min(
+                      100,
+                      Math.max(
+                        0,
+                        (((data.y_closed ?? 796) - yPos) /
+                          Math.max(1, (data.y_closed ?? 796) - (data.y_open ?? 240))) *
+                          100
+                      )
+                    )
+                  : 100
+              }%`,
+            }}
           />
         </div>
-        <span className="metric-subtext">Travel bounds: 420 px – 1020 px</span>
+        <span className="metric-subtext">
+          Travel: {data.y_open ?? 240}px – {data.y_closed ?? 796}px ({data.tag_panel || 'middle'} panel)
+        </span>
       </div>
     </div>
   );

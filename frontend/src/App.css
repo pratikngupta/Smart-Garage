@@ -154,6 +154,46 @@
   border-color: #e4e4e7;
 }
 
+.btn-warning {
+  background-color: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fbbf24;
+}
+
+.btn-warning:hover:not(:disabled) {
+  background-color: rgba(245, 158, 11, 0.22);
+  border-color: #f59e0b;
+}
+
+.btn-xs {
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+/* Status Disabled Alert Banner */
+.status-disabled-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background-color: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 4px;
+  padding: 9px 14px;
+  gap: 12px;
+}
+
+.banner-content {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: #fbbf24;
+}
+
+.banner-content strong {
+  color: #fef3c7;
+}
+
 /* 2. Structured Metrics Grid */
 .metrics-grid {
   display: grid;

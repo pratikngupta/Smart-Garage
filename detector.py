@@ -9,6 +9,8 @@ Analyzes garage camera snapshots to determine:
 """
 
 import argparse
+import json
+import os
 import sys
 import time
 from datetime import datetime
@@ -20,25 +22,87 @@ import numpy as np
 
 # Path to the reference CLOSED tag template
 DEFAULT_TEMPLATE_PATH = Path(__file__).parent / "templates" / "closed_tag.png"
+DEFAULT_CALIBRATION_PATH = Path(__file__).parent / "calibration.json"
 
-# Calibration constants for the garage door vertical travel (based on 2304x1296 camera feed)
-# When fully closed, the tag center is at y ~ 1038
-# When fully open (reached the top ceiling curve), the bottom panel is at y ~ 438
-Y_TAG_CLOSED = 1038
-Y_TAG_OPEN = 438
-VERTICAL_TRAVEL_PX = Y_TAG_CLOSED - Y_TAG_OPEN  # ~600 px
+# Default calibration configuration for garage door vertical travel (based on 2304x1296 camera feed)
+DEFAULT_CALIBRATION: Dict[str, Any] = {
+    "version": 1,
+    "description": "Smart Garage Door Camera Vision Calibration",
+    "tag_panel": "middle",
+    "reference_resolution": [2304, 1296],
+    "y_closed": 796,
+    "y_open": 240,
+    "corridor_x_min_ratio": 0.32,
+    "corridor_x_max_ratio": 0.58,
+    "corridor_y_min_ratio": 0.12,
+    "corridor_y_max_ratio": 0.75,
+    "door_frame_left": 650,
+    "door_frame_right": 1450,
+    "door_frame_header": 220,
+    "door_frame_floor": 860,
+    "closed_deadband_percent": 3,
+    "open_deadband_percent": 95,
+}
 
-# Vertical travel corridor where the tag travels as the door rises
-CORRIDOR_X_MIN_RATIO = 0.25  # ~576 px
-CORRIDOR_X_MAX_RATIO = 0.40  # ~920 px
-CORRIDOR_Y_MIN_RATIO = 0.26  # ~336 px
-CORRIDOR_Y_MAX_RATIO = 0.88  # ~1140 px
+_CALIBRATION_CACHE: Dict[str, Any] = {}
+_CALIBRATION_MTIME: float = 0.0
 
-# Door frame boundaries for visual ruler & position lines
-DOOR_FRAME_LEFT = 470
-DOOR_FRAME_RIGHT = 1260
-DOOR_FRAME_HEADER = 330
-DOOR_FRAME_FLOOR = 1075
+
+def load_calibration(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Loads calibration settings from calibration.json with automatic mtime caching."""
+    global _CALIBRATION_CACHE, _CALIBRATION_MTIME
+    calib_file = Path(path or os.environ.get("CALIBRATION_FILE") or DEFAULT_CALIBRATION_PATH).resolve()
+
+    if not calib_file.exists():
+        return dict(DEFAULT_CALIBRATION)
+
+    try:
+        mtime = calib_file.stat().st_mtime
+        if _CALIBRATION_CACHE and mtime == _CALIBRATION_MTIME:
+            return _CALIBRATION_CACHE
+
+        with open(calib_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            merged = dict(DEFAULT_CALIBRATION)
+            merged.update(data)
+            _CALIBRATION_CACHE = merged
+            _CALIBRATION_MTIME = mtime
+            return _CALIBRATION_CACHE
+    except Exception as e:
+        print(f"[Detector] Warning: failed to read calibration file {calib_file}: {e}", file=sys.stderr)
+        return dict(DEFAULT_CALIBRATION)
+
+
+def save_calibration(new_data: Dict[str, Any], path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Saves updated calibration settings to calibration.json."""
+    global _CALIBRATION_CACHE, _CALIBRATION_MTIME
+    calib_file = Path(path or os.environ.get("CALIBRATION_FILE") or DEFAULT_CALIBRATION_PATH).resolve()
+
+    current = load_calibration(calib_file)
+    current.update(new_data)
+    current["updated_at"] = datetime.now().isoformat()
+
+    calib_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(calib_file, "w", encoding="utf-8") as f:
+        json.dump(current, f, indent=2)
+
+    _CALIBRATION_CACHE = current
+    _CALIBRATION_MTIME = calib_file.stat().st_mtime
+    return _CALIBRATION_CACHE
+
+
+# Legacy aliases for backward compatibility
+Y_TAG_CLOSED = DEFAULT_CALIBRATION["y_closed"]
+Y_TAG_OPEN = DEFAULT_CALIBRATION["y_open"]
+VERTICAL_TRAVEL_PX = Y_TAG_CLOSED - Y_TAG_OPEN
+CORRIDOR_X_MIN_RATIO = DEFAULT_CALIBRATION["corridor_x_min_ratio"]
+CORRIDOR_X_MAX_RATIO = DEFAULT_CALIBRATION["corridor_x_max_ratio"]
+CORRIDOR_Y_MIN_RATIO = DEFAULT_CALIBRATION["corridor_y_min_ratio"]
+CORRIDOR_Y_MAX_RATIO = DEFAULT_CALIBRATION["corridor_y_max_ratio"]
+DOOR_FRAME_LEFT = DEFAULT_CALIBRATION["door_frame_left"]
+DOOR_FRAME_RIGHT = DEFAULT_CALIBRATION["door_frame_right"]
+DOOR_FRAME_HEADER = DEFAULT_CALIBRATION["door_frame_header"]
+DOOR_FRAME_FLOOR = DEFAULT_CALIBRATION["door_frame_floor"]
 
 # Match confidence threshold
 DEFAULT_THRESHOLD = 0.55
@@ -296,24 +360,28 @@ def detect_garage_status(
 
     h_img, w_img = img_color.shape[:2]
 
-    # Scale calibrated coordinates if image resolution is different from 2304x1296
-    scale_x = w_img / 2304.0
-    scale_y = h_img / 1296.0
+    # Load dynamic calibration configuration
+    calib = load_calibration()
+    ref_w, ref_h = calib.get("reference_resolution", [2304, 1296])
+
+    # Scale calibrated coordinates if image resolution is different from reference
+    scale_x = w_img / float(ref_w)
+    scale_y = h_img / float(ref_h)
 
     # Retrieve pre-scaled template bank (zero cv2.resize operations during inference)
     prescaled_bank = get_prescaled_bank(scale_x, scale_y, template_path)
 
-    y_closed = int(Y_TAG_CLOSED * scale_y)
-    y_open = int(Y_TAG_OPEN * scale_y)
+    y_closed = int(calib.get("y_closed", 796) * scale_y)
+    y_open = int(calib.get("y_open", 240) * scale_y)
     travel_px = max(1, y_closed - y_open)
 
     # 3. Define Corridor along which the marker moves vertically
     t_start = time.perf_counter()
 
-    c_xmin = int(w_img * CORRIDOR_X_MIN_RATIO)
-    c_xmax = int(w_img * CORRIDOR_X_MAX_RATIO)
-    c_ymin = int(h_img * CORRIDOR_Y_MIN_RATIO)
-    c_ymax = int(h_img * CORRIDOR_Y_MAX_RATIO)
+    c_xmin = int(w_img * calib.get("corridor_x_min_ratio", 0.32))
+    c_xmax = int(w_img * calib.get("corridor_x_max_ratio", 0.58))
+    c_ymin = int(h_img * calib.get("corridor_y_min_ratio", 0.12))
+    c_ymax = int(h_img * calib.get("corridor_y_max_ratio", 0.75))
 
     # 3b. Lighting-adaptive preprocessing — detect IR / low-light mode once
     #     and use the enhanced grayscale for all subsequent detection steps.
@@ -435,12 +503,14 @@ def detect_garage_status(
         detected_y = None
 
     # Categorize status with deadbands
-    if open_percent <= 3:
+    closed_db = calib.get("closed_deadband_percent", 3)
+    open_db = calib.get("open_deadband_percent", 95)
+    if open_percent <= closed_db:
         status = "CLOSED"
         open_percent = 0
         is_closed = True
         is_open = False
-    elif open_percent >= 95:
+    elif open_percent >= open_db:
         status = "OPEN"
         open_percent = 100
         is_closed = False
@@ -473,7 +543,9 @@ def detect_garage_status(
             status_text = f"DOOR {open_percent}%"
 
         # 5a. Draw vertical height ruler along the side track
-        ruler_x = int(440 * scale_x)
+        door_left = int(calib.get("door_frame_left", 650) * scale_x)
+        door_right = int(calib.get("door_frame_right", 1450) * scale_x)
+        ruler_x = max(25, min(door_left - 30, c_xmin - 20))
         cv2.line(annotated_img, (ruler_x, y_open), (ruler_x, y_closed), (220, 220, 220), 2)
         for pct_tick in [0, 25, 50, 75, 100]:
             tick_y = int(y_closed - (pct_tick / 100.0) * travel_px)
@@ -491,9 +563,7 @@ def detect_garage_status(
 
         # 5b. Draw horizontal door position line across the door width
         curr_y = detected_y if detected_y is not None else int(y_closed - (open_percent / 100.0) * travel_px)
-        left_bound = int(DOOR_FRAME_LEFT * scale_x)
-        right_bound = int(DOOR_FRAME_RIGHT * scale_x)
-        cv2.line(annotated_img, (left_bound, curr_y), (right_bound, curr_y), theme_color, 2, cv2.LINE_AA)
+        cv2.line(annotated_img, (door_left, curr_y), (door_right, curr_y), theme_color, 2, cv2.LINE_AA)
 
         # 5c. Draw detected marker (ArUco or Template)
         if aruco_corners is not None:
@@ -605,6 +675,9 @@ def detect_garage_status(
         "marker_box": marker_box,
         "annotated_path": annotated_saved_path,
         "lowlight": _lowlight,
+        "y_closed": y_closed,
+        "y_open": y_open,
+        "tag_panel": calib.get("tag_panel", "middle"),
     }
 
 

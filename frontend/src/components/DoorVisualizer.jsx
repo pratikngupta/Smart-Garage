@@ -11,7 +11,10 @@ export function DoorVisualizer({ data }) {
   let headline = 'Secured and closed';
   let detail = 'Stationary at baseline floor';
 
-  if (status === 'OPEN' || percent >= 95) {
+  if (data.status_disabled || status === 'DISABLED') {
+    headline = 'Status tracking disabled';
+    detail = 'Muted (dawn/lighting override active)';
+  } else if (status === 'OPEN' || percent >= 95) {
     headline = 'Fully open';
     detail = 'Resting at top ceiling limit';
   } else if (percent > 0) {
@@ -62,16 +65,26 @@ export function DoorVisualizer({ data }) {
               <path d="M15 55 L35 25 L85 15 L160 15 L195 28 L230 45 L235 60 L220 60 C215 50 195 50 190 60 L60 60 C55 50 35 50 30 60 Z" />
             </svg>
 
-            {/* Door Slat Assembly */}
+            {/* Door Slat Assembly (4 Panels: Top, Upper-Mid, Lower-Mid, Bottom) */}
             <div
               className="door-assembly"
               style={{ transform: `translateY(-${liftAmount}%)` }}
             >
-              <div className="slat" />
-              <div className="slat" />
+              <div className="slat">
+                {data.tag_panel === 'top' && (
+                  <span className="tag-box font-mono">TAG:0</span>
+                )}
+              </div>
+              <div className="slat">
+                {(data.tag_panel === 'middle' || !data.tag_panel) && (
+                  <span className="tag-box font-mono">TAG:0</span>
+                )}
+              </div>
               <div className="slat" />
               <div className="slat">
-                <span className="tag-box font-mono">TAG:0</span>
+                {data.tag_panel === 'bottom' && (
+                  <span className="tag-box font-mono">TAG:0</span>
+                )}
               </div>
             </div>
 

@@ -21,11 +21,18 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from detector import detect_garage_status, DetectionSmoother
+from detector import (
+    ARUCO_TARGET_ID,
+    _ARUCO_DETECTOR,
+    DetectionSmoother,
+    detect_garage_status,
+    load_calibration,
+    save_calibration,
+)
 from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
 DEFAULT_PORT = int(os.environ.get("WEB_PORT", "8080"))
@@ -65,15 +72,20 @@ class DashboardState:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.status = "CLOSED"
+        calib = load_calibration()
+        self.status_disabled = bool(calib.get("status_disabled", False))
+        self.status = "DISABLED" if self.status_disabled else "CLOSED"
         self.open_percent = 0
         self.is_closed = True
         self.is_open = False
         self.confidence = 94.0
         self.inference_ms = 22.0
         self.tag_detected = True
-        self.y_pos = 1020
-        self.motion = "stationary"
+        self.y_pos = 796
+        self.y_closed = 796
+        self.y_open = 240
+        self.tag_panel = "middle"
+        self.motion = "disabled" if self.status_disabled else "stationary"
         self.last_updated = datetime.now().isoformat()
         self.latest_frame_jpeg: Optional[bytes] = None
         self.frame_id = 0
@@ -149,6 +161,34 @@ class DashboardState:
                 pass
         self.broadcast_ws()
 
+    def set_status_disabled(self, disabled: bool):
+        with self.lock:
+            self.status_disabled = bool(disabled)
+            msg = (
+                "Door status tracking DISABLED (dawn/maintenance override)"
+                if self.status_disabled
+                else "Door status tracking RE-ENABLED"
+            )
+            self.events.insert(
+                0,
+                {
+                    "time": datetime.now().strftime("%H:%M:%S"),
+                    "type": "override",
+                    "message": msg,
+                    "status": "DISABLED" if self.status_disabled else self.status,
+                },
+            )
+            self.events = self.events[:50]
+            if self.status_disabled:
+                self.status = "DISABLED"
+                self.open_percent = 0
+                self.is_closed = True
+                self.is_open = False
+                self.motion = "disabled"
+            else:
+                self.motion = "stationary"
+        self.broadcast_ws()
+
     def update(
         self,
         detection: Dict[str, Any],
@@ -159,10 +199,19 @@ class DashboardState:
             prev_status = self.status
             prev_pct = self.open_percent
 
-            self.status = detection.get("status", self.status)
-            self.open_percent = int(detection.get("open_percent", self.open_percent))
-            self.is_closed = bool(detection.get("is_closed", self.open_percent <= 3))
-            self.is_open = bool(detection.get("is_open", self.open_percent >= 95))
+            if self.status_disabled:
+                self.status = "DISABLED"
+                self.open_percent = 0
+                self.is_closed = True
+                self.is_open = False
+                self.motion = "disabled"
+            else:
+                self.status = detection.get("status", self.status)
+                self.open_percent = int(detection.get("open_percent", self.open_percent))
+                self.is_closed = bool(detection.get("is_closed", self.open_percent <= 3))
+                self.is_open = bool(detection.get("is_open", self.open_percent >= 95))
+                self.motion = motion
+
             self.confidence = (
                 float(detection.get("confidence", 0.0)) * 100.0
                 if detection.get("confidence", 0.0) <= 1.0
@@ -171,7 +220,9 @@ class DashboardState:
             self.inference_ms = float(detection.get("inference_ms", 0.0))
             self.tag_detected = bool(detection.get("tag_detected", False))
             self.y_pos = detection.get("y_pos")
-            self.motion = motion
+            self.y_closed = detection.get("y_closed", self.y_closed)
+            self.y_open = detection.get("y_open", self.y_open)
+            self.tag_panel = detection.get("tag_panel", self.tag_panel)
             self.last_updated = datetime.now().isoformat()
             self.frame_id += 1
             self.lowlight = bool(detection.get("lowlight", False))
@@ -206,7 +257,8 @@ class DashboardState:
             is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
             rem = max(0, int(self.fast_polling_until - now_ts))
             return {
-                "status": self.status,
+                "status": "DISABLED" if self.status_disabled else self.status,
+                "status_disabled": self.status_disabled,
                 "open_percent": self.open_percent,
                 "is_closed": self.is_closed,
                 "is_open": self.is_open,
@@ -214,6 +266,9 @@ class DashboardState:
                 "inference_ms": round(self.inference_ms, 1),
                 "tag_detected": self.tag_detected,
                 "y_pos": self.y_pos,
+                "y_closed": self.y_closed,
+                "y_open": self.y_open,
+                "tag_panel": self.tag_panel,
                 "motion": self.motion,
                 "is_fast_mode": is_fast,
                 "fast_remaining_sec": rem,
@@ -330,6 +385,195 @@ def trigger_endpoint():
         "success": True,
         "message": f"Trigger received! Fast vision tracking enabled for {fast_duration:.0f}s.",
     }
+
+
+@app.post("/api/status/toggle")
+async def toggle_status_endpoint(request: Request):
+    """Toggles or sets door status tracking disabled state (e.g. for dawn-time false triggers)."""
+    try:
+        body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    except Exception:
+        body = {}
+    new_val = body.get("disabled")
+    if new_val is None:
+        new_val = not GLOBAL_STATE.status_disabled
+    GLOBAL_STATE.set_status_disabled(bool(new_val))
+    save_calibration({"status_disabled": bool(new_val)})
+    return {
+        "success": True,
+        "status_disabled": GLOBAL_STATE.status_disabled,
+        "status": GLOBAL_STATE.get_status_dict(),
+    }
+
+
+@app.post("/api/status/disable")
+def disable_status_endpoint():
+    """Disables door status tracking (e.g. at dawn or for maintenance)."""
+    GLOBAL_STATE.set_status_disabled(True)
+    save_calibration({"status_disabled": True})
+    return {"success": True, "status_disabled": True, "status": GLOBAL_STATE.get_status_dict()}
+
+
+@app.post("/api/status/enable")
+def enable_status_endpoint():
+    """Re-enables normal door status tracking."""
+    GLOBAL_STATE.set_status_disabled(False)
+    save_calibration({"status_disabled": False})
+    return {"success": True, "status_disabled": False, "status": GLOBAL_STATE.get_status_dict()}
+
+
+@app.get("/api/calibration")
+def get_calibration_endpoint():
+    """Returns stored calibration settings and current live marker detection."""
+    calib = load_calibration()
+    live_marker = None
+    try:
+        sample_path = Path("snapshots/ha_live.jpg")
+        if sample_path.exists():
+            img = cv2.imread(str(sample_path))
+            if img is not None and _ARUCO_DETECTOR is not None:
+                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+                if ids is not None and len(ids) > 0:
+                    for idx, mid in enumerate(ids.flatten()):
+                        if mid == ARUCO_TARGET_ID:
+                            c = corners[idx][0]
+                            live_marker = {
+                                "id": int(mid),
+                                "center_x": int(round(float(np.mean(c[:, 0])))),
+                                "center_y": int(round(float(np.mean(c[:, 1])))),
+                                "width": int(round(float(np.max(c[:, 0]) - np.min(c[:, 0])))),
+                                "height": int(round(float(np.max(c[:, 1]) - np.min(c[:, 1])))),
+                            }
+                            break
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "calibration": calib,
+        "live_marker": live_marker,
+        "current_y": GLOBAL_STATE.y_pos,
+    }
+
+
+@app.post("/api/calibration")
+async def update_calibration_endpoint(request: Request):
+    """Updates calibration settings in calibration.json."""
+    try:
+        body = await request.json()
+        new_calib = save_calibration(body)
+        return {"success": True, "calibration": new_calib}
+    except Exception as e:
+        return JSONResponse(status_code=400, content={"success": False, "error": str(e)})
+
+
+@app.post("/api/calibration/capture-closed")
+def capture_closed_endpoint():
+    """Captures a live snapshot, detects ArUco marker, and sets CLOSED position & corridor."""
+    try:
+        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
+        img = cv2.imread(str(img_path))
+        if img is None or _ARUCO_DETECTOR is None:
+            return JSONResponse(status_code=500, content={"success": False, "error": "Camera frame read error"})
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+        if ids is None or len(ids) == 0:
+            return JSONResponse(status_code=400, content={"success": False, "error": "No ArUco marker ID 0 found in frame!"})
+
+        h_img, w_img = img.shape[:2]
+        c = corners[0][0]
+        cx = int(round(float(np.mean(c[:, 0]))))
+        cy = int(round(float(np.mean(c[:, 1]))))
+        tag_w = int(round(float(np.max(c[:, 0]) - np.min(c[:, 0]))))
+
+        margin_px = max(250, int(tag_w * 4.0))
+        x_min = max(0.05, round((cx - margin_px) / float(w_img), 3))
+        x_max = min(0.95, round((cx + margin_px) / float(w_img), 3))
+        y_max = min(0.98, round((cy + int(tag_w * 1.5)) / float(h_img), 3))
+
+        updates = {
+            "reference_resolution": [w_img, h_img],
+            "y_closed": cy,
+            "corridor_x_min_ratio": x_min,
+            "corridor_x_max_ratio": x_max,
+            "corridor_y_max_ratio": y_max,
+            "door_frame_left": max(50, cx - int(tag_w * 8.0)),
+            "door_frame_right": min(w_img - 50, cx + int(tag_w * 8.0)),
+            "door_frame_floor": min(h_img - 20, cy + int(tag_w * 1.5)),
+        }
+        new_calib = save_calibration(updates)
+
+        # Trigger re-scan with new calibration
+        res = _SMOOTHER.run(img_path, annotate=True, output_annotated_path="snapshots/ha_latest_annotated.jpg")
+        annotated_file = Path("snapshots/ha_latest_annotated.jpg")
+        img_bytes = annotated_file.read_bytes() if annotated_file.exists() else None
+        GLOBAL_STATE.update(res, motion="calibrated_closed", jpeg_bytes=img_bytes)
+
+        return {"success": True, "calibration": new_calib, "result": res}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
+
+
+@app.post("/api/calibration/capture-open")
+def capture_open_endpoint():
+    """Captures a live snapshot and sets OPEN limit."""
+    try:
+        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
+        img = cv2.imread(str(img_path))
+        calib = load_calibration()
+        y_closed = calib.get("y_closed", 796)
+
+        y_open = max(180, int(y_closed - 550))
+        if img is not None and _ARUCO_DETECTOR is not None:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+            if ids is not None and len(ids) > 0:
+                c = corners[0][0]
+                y_open = int(round(float(np.mean(c[:, 1]))))
+
+        updates = {
+            "y_open": y_open,
+            "corridor_y_min_ratio": max(0.05, round(y_open / 1296.0 - 0.05, 3)),
+            "door_frame_header": y_open,
+        }
+        new_calib = save_calibration(updates)
+
+        res = _SMOOTHER.run(img_path, annotate=True, output_annotated_path="snapshots/ha_latest_annotated.jpg")
+        annotated_file = Path("snapshots/ha_latest_annotated.jpg")
+        img_bytes = annotated_file.read_bytes() if annotated_file.exists() else None
+        GLOBAL_STATE.update(res, motion="calibrated_open", jpeg_bytes=img_bytes)
+
+        return {"success": True, "calibration": new_calib, "result": res}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
+
+
+@app.get("/api/tag/printable.pdf")
+def get_printable_pdf():
+    """Directly download the maximum printable US Letter PDF."""
+    pdf_path = Path(__file__).resolve().parent / "templates" / "aruco_marker_letter.pdf"
+    if not pdf_path.exists():
+        return JSONResponse(status_code=404, content={"error": "Printable PDF not generated"})
+    return FileResponse(
+        str(pdf_path),
+        media_type="application/pdf",
+        filename="aruco_marker_letter.pdf",
+    )
+
+
+@app.get("/api/tag/printable.png")
+def get_printable_png():
+    """Directly download the 300 DPI printable US Letter PNG."""
+    png_path = Path(__file__).resolve().parent / "templates" / "aruco_marker_letter.png"
+    if not png_path.exists():
+        return JSONResponse(status_code=404, content={"error": "Printable PNG not generated"})
+    return FileResponse(
+        str(png_path),
+        media_type="image/png",
+        filename="aruco_marker_letter.png",
+    )
 
 
 @app.websocket("/api/ws")

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "description": "Smart Garage Door Camera Vision Calibration",
+  "tag_panel": "middle",
+  "reference_resolution": [
+    2304,
+    1296
+  ],
+  "y_closed": 453,
+  "y_open": 180,
+  "corridor_x_min_ratio": 0.338,
+  "corridor_x_max_ratio": 0.56,
+  "corridor_y_min_ratio": 0.089,
+  "corridor_y_max_ratio": 0.424,
+  "door_frame_left": 522,
+  "door_frame_right": 1546,
+  "door_frame_header": 180,
+  "door_frame_floor": 549,
+  "closed_deadband_percent": 3,
+  "open_deadband_percent": 95,
+  "updated_at": "2026-10-17T10:58:27.075746",
+  "status_disabled": false
+}

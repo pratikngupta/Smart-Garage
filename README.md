@@ -45,15 +45,42 @@ You can pass the URL as a CLI argument or via the `SCRYPTED_WEBHOOK_URL` environ
 
 ## CLI Options
 
-## Checking Garage Door Status & Height Tracking
+The script tracks the garage door's position as it moves up or down using an ArUco fiducial marker (`DICT_4X4_50`, ID #0).
 
-The script tracks the garage door's position as it moves up or down using the **CLOSED** marker on the door's bottom panel:
+### Printable Tag (Maximum US Letter Sheet)
+A ready-to-print full-page template is provided in both vector PDF and 300 DPI high-resolution PNG:
+- **Vector PDF**: `templates/aruco_marker_letter.pdf` (Download directly from web dashboard or print at 100% scale)
+- **High-Res PNG**: `templates/aruco_marker_letter.png`
+- **Re-generate**: Run `./.venv/bin/python generate_printable_marker.py`
 
-| Height Position | Status | Open % |
-|---|---|---|
-| Bottom floor ($y \approx 1020$) | **CLOSED** | `0%` |
-| Rising along vertical track ($y \approx 1020 \to 420$) | **PARTIALLY_OPEN** | `1% - 94%` (proportional to height) |
-| Top ceiling track ($y \le 420$) or out of view | **OPEN** | `100%` |
+> [!TIP]
+> **Print Setting**: Always select **Scale: 100%** (Do **NOT** choose "Fit to Page" or "Shrink to Printable Area"). A 1-inch and 50-mm calibration ruler is printed at the bottom of the sheet to verify exact scale with a physical ruler.
+
+### Tag Mounting Location (Middle vs. Top Section)
+
+| Placement | Car Occlusion | Travel Tracking | Recommendation |
+|---|---|---|---|
+| **Panel 2 or 3 (Middle Section)** | **None** (clears sedan & SUV hoods) | **0% to ~80% continuous % tracking** before entering ceiling curve | **Strongly Recommended** |
+| **Panel 4 (Top Section)** | **None** (highest point on door) | **Binary (Closed vs. Open)**; tilts into ceiling within first 15–20% of lifting | Use only if continuous % tracking is not needed |
+| **Panel 1 (Bottom Section)** | **High Risk** (blocked by car bumper/hood) | Tracks full travel when car is absent | Avoid if parking cars inside |
+
+---
+
+## Calibration Tool (`calibrate.py`)
+
+Calibration is stored in `calibration.json` and automatically hot-reloaded by `detector.py`, `ha_mqtt.py`, and the web dashboard without needing container restarts.
+
+```bash
+# 1. Interactive step-by-step wizard
+./.venv/bin/python calibrate.py --wizard
+
+# 2. Check current calibration vs live camera detection
+./.venv/bin/python calibrate.py --status
+
+# 3. One-click calibration from live camera
+./.venv/bin/python calibrate.py --set-closed   # Run when door is closed
+./.venv/bin/python calibrate.py --set-open     # Run when door is open
+```
 
 ---
 
