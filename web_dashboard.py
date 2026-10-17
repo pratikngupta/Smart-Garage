@@ -232,6 +232,8 @@ class DashboardState:
 
             if polling_mode is not None:
                 self.polling_mode = polling_mode
+                if polling_mode == "idle":
+                    self.fast_polling_until = 0.0
             else:
                 now_ts = time.time()
                 is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
@@ -279,10 +281,10 @@ class DashboardState:
     def get_status_dict(self) -> Dict[str, Any]:
         with self.lock:
             now_ts = time.time()
-            is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
+            is_fast = (self.polling_mode == "moving") or (now_ts < self.fast_polling_until) or (self.motion != "stationary")
             rem = max(0, int(self.fast_polling_until - now_ts))
-            current_interval = self.poll_interval_moving if is_fast else self.poll_interval_idle
-            mode = "moving" if is_fast else "idle"
+            current_interval = self.current_poll_interval if self.current_poll_interval else (self.poll_interval_moving if is_fast else self.poll_interval_idle)
+            mode = self.polling_mode if self.polling_mode else ("moving" if is_fast else "idle")
             return {
                 "status": "DISABLED" if self.status_disabled else self.status,
                 "status_disabled": self.status_disabled,

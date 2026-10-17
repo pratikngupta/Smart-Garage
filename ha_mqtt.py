@@ -148,7 +148,7 @@ class HomeAssistantMQTTBridge:
         self.last_pct: Optional[int] = None
         self.current_state = "closed"
         self.current_pct = 0
-        self.stationary_count = 0
+        self.stationary_count = 10
         self.commanded_state: Optional[str] = None
         self.commanded_until = 0.0
 
@@ -683,7 +683,7 @@ class HomeAssistantMQTTBridge:
                 if self.last_pct is None:
                     motion = "stationary"
                     ha_state = "closed" if pct <= 3 else "open"
-                    self.stationary_count = 0
+                    self.stationary_count = 10
                 else:
                     diff = pct - self.last_pct
 
@@ -691,13 +691,17 @@ class HomeAssistantMQTTBridge:
                     if pct <= 3 and self.current_state != "opening" and self.commanded_state != "opening":
                         motion = "stationary"
                         ha_state = "closed"
-                        self.stationary_count = 0
+                        self.stationary_count = min(self.stationary_count + 1, 100)
                         self.commanded_state = None
+                        if self.stationary_count >= 3:
+                            self.fast_polling_until = 0.0  # Confirmed closed at floor; return to IDLE mode
                     elif pct >= 95 and self.current_state != "closing" and self.commanded_state != "closing":
                         motion = "stationary"
                         ha_state = "open"
-                        self.stationary_count = 0
+                        self.stationary_count = min(self.stationary_count + 1, 100)
                         self.commanded_state = None
+                        if self.stationary_count >= 3:
+                            self.fast_polling_until = 0.0  # Confirmed open at ceiling; return to IDLE mode
 
                     # 2. Command hold during motor startup delay
                     elif self.commanded_state and time.time() < self.commanded_until:
