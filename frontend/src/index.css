@@ -1,43 +1,38 @@
 :root {
-  /* Surface Tokens (Linear / Vercel Zinc Foundation) */
-  --bg-app: #09090b;          /* zinc-950 */
-  --bg-panel: #101012;        /* Flat neutral panel surface */
-  --bg-header: #141416;       /* Header surface */
-  --bg-subtle: #18181b;       /* zinc-900 */
-  --bg-hover: #222226;
-  --bg-active: #27272a;
+  /* Powder-coated steel surfaces (steel-tinted zinc) */
+  --steel-950: #0c0e11;
+  --steel-900: #14171c;
+  --steel-850: #1a1e24;
+  --steel-800: #232931;
+  --steel-750: #2b323c;
 
-  /* Structural High-Contrast 1px Borders */
-  --border-subtle: #1f1f23;
-  --border-base: #27272a;     /* zinc-800 */
-  --border-hover: #3f3f46;    /* zinc-700 */
+  /* Machined 1px seams */
+  --seam: #262d36;
+  --seam-dim: #1d232b;
 
-  /* Typographic Tokens */
-  --text-primary: #f4f4f5;    /* zinc-100 */
-  --text-secondary: #a1a1aa;  /* zinc-400 */
-  --text-tertiary: #71717a;   /* zinc-500 */
-  --text-dark: #52525b;       /* zinc-600 */
+  /* Type tones */
+  --text-1: #edeff2;
+  --text-2: #9aa3ad;
+  --text-3: #667080;
 
-  /* Technical Operational Status Accents (Flat, Solid) */
-  --status-emerald: #10b981;  /* Emerald */
-  --status-emerald-bg: rgba(16, 185, 129, 0.08);
-  --status-emerald-border: rgba(16, 185, 129, 0.25);
+  /* Single accent: safety amber = actionable / in motion */
+  --safety: #ffb020;
 
-  --status-amber: #f59e0b;    /* Amber */
-  --status-amber-bg: rgba(245, 158, 11, 0.08);
-  --status-amber-border: rgba(245, 158, 11, 0.25);
+  /* Pilot lamps (machine indicator states) */
+  --lamp-green: #46c878;
+  --lamp-amber: #ffb020;
+  --lamp-red: #ff5a3c;
+  --lamp-off: #39414c;
 
-  --status-rose: #ef4444;     /* Rose / Red */
-  --status-rose-bg: rgba(239, 68, 68, 0.08);
-  --status-rose-border: rgba(239, 68, 68, 0.25);
+  /* Instrument overlay: IR mode on the feed only */
+  --ir: #9d8cff;
 
-  --status-purple: #a855f7;   /* Violet IR */
-  --status-purple-bg: rgba(168, 85, 247, 0.08);
-  --status-purple-border: rgba(168, 85, 247, 0.25);
+  /* Type */
+  --font-display: 'Big Shoulders Display', 'Archivo', -apple-system, sans-serif;
+  --font-body: 'Archivo', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Fonts */
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --radius: 2px;
 }
 
 * {
@@ -46,34 +41,59 @@
   padding: 0;
 }
 
-html, body {
-  background-color: var(--bg-app);
-  color: var(--text-primary);
-  font-family: var(--font-sans);
+html,
+body {
+  background-color: var(--steel-950);
+  color: var(--text-1);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   min-height: 100vh;
 }
 
-/* Strictly enforce monospace and tabular figures on numeric and telemetry metrics */
-.font-mono {
+#root {
+  min-height: 100vh;
+}
+
+/* Monospace data with tabular figures */
+.data {
   font-family: var(--font-mono);
-  font-feature-settings: 'tnum' 1;
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom minimal scrollbar */
+:focus-visible {
+  outline: 2px solid var(--safety);
+  outline-offset: 2px;
+  border-radius: var(--radius);
+}
+
+::selection {
+  background: rgba(255, 176, 32, 0.28);
+}
+
 ::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--border-base);
-  border-radius: 2px;
+  background: var(--steel-750);
+  border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--border-hover);
+  background: var(--steel-800);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }

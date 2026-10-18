@@ -33,6 +33,8 @@ export function useTelemetry() {
   const [connected, setConnected] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [isOperating, setIsOperating] = useState(false);
+  const [command, setCommand] = useState(null);
+  const [isTogglingStatus, setIsTogglingStatus] = useState(false);
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
 
@@ -43,6 +45,13 @@ export function useTelemetry() {
       events: payload.events || prev.events,
     }));
   }, []);
+
+  // Auto-clear inline command feedback so it doesn't linger
+  useEffect(() => {
+    if (!command) return undefined;
+    const t = setTimeout(() => setCommand(null), 6000);
+    return () => clearTimeout(t);
+  }, [command]);
 
   const fetchHttp = useCallback(async () => {
     try {
@@ -129,23 +138,23 @@ export function useTelemetry() {
 
   const operateDoor = async () => {
     if (isOperating) return;
-    if (!window.confirm('Operate the garage door?')) return;
     setIsOperating(true);
+    setCommand(null);
     try {
       const res = await fetch('/api/trigger', { method: 'POST' });
       const json = await res.json();
-      if (json.message) {
-        alert(json.message);
-      }
+      setCommand(
+        json.success
+          ? { text: json.message, ok: true }
+          : { text: `Trigger failed — ${json.error || 'unknown error'}`, ok: false },
+      );
       await fetchHttp();
     } catch (e) {
-      alert('Operation failed: ' + e.message);
+      setCommand({ text: `Trigger failed — ${e.message}`, ok: false });
     } finally {
       setIsOperating(false);
     }
   };
-
-  const [isTogglingStatus, setIsTogglingStatus] = useState(false);
 
   const toggleStatusDisabled = async (forceValue) => {
     if (isTogglingStatus) return;
@@ -176,6 +185,7 @@ export function useTelemetry() {
     isScanning,
     isOperating,
     isTogglingStatus,
+    command,
     scanNow,
     operateDoor,
     toggleStatusDisabled,

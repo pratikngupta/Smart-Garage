@@ -1,41 +1,41 @@
-import React from 'react';
+import { statusChipClass } from '../lib/status';
 
 export function ActivityLog({ events }) {
   const logList = events && events.length > 0 ? events : [];
 
   return (
-    <div className="card-panel flex-1">
-      <div className="panel-header">
-        <h2 className="panel-title">ACTIVITY LOG</h2>
-        <span className="panel-subtext font-mono">{logList.length} entries</span>
+    <section className="panel" aria-label="Activity log">
+      <div className="panel-head">
+        <h2 className="panel-title">Activity</h2>
+        <span className="panel-meta">{logList.length} entries</span>
       </div>
 
-      <div className="panel-body no-padding">
-        <div className="log-table-wrapper">
-          <table className="log-table">
-            <thead>
-              <tr>
-                <th style={{ width: '85px' }}>Timestamp</th>
-                <th style={{ width: '70px' }}>Type</th>
-                <th>Message</th>
-                <th style={{ width: '70px', textAlign: 'right' }}>Status</th>
+      <div className="log-body">
+        <table className="log-table">
+          <thead>
+            <tr>
+              <th style={{ width: 74 }}>Time</th>
+              <th style={{ width: 92 }}>Type</th>
+              <th>Message</th>
+              <th style={{ width: 84, textAlign: 'right' }}>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {logList.map((item, idx) => (
+              <tr key={`${item.time}-${idx}`}>
+                <td className="log-time">{item.time}</td>
+                <td className="log-type">{item.type || 'system'}</td>
+                <td className="log-message" title={item.message}>
+                  {item.message}
+                </td>
+                <td style={{ textAlign: 'right' }}>
+                  <span className={statusChipClass(item.status)}>{item.status || 'LOG'}</span>
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {logList.map((item, idx) => (
-                <tr key={`${item.time}-${idx}`}>
-                  <td className="font-mono text-tertiary">{item.time}</td>
-                  <td className="text-secondary">{item.type || 'system'}</td>
-                  <td className="log-message text-primary">{item.message}</td>
-                  <td className="text-right">
-                    <span className="log-tag font-mono">{item.status || 'LOG'}</span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+            ))}
+          </tbody>
+        </table>
       </div>
-    </div>
+    </section>
   );
 }
