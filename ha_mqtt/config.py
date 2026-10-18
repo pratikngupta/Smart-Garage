@@ -1,0 +1,55 @@
+"""Configuration defaults and MQTT topic constants for the HA bridge."""
+import os
+
+# MQTT & Web Configuration Defaults
+DEFAULT_MQTT_BROKER = os.environ.get("MQTT_BROKER", "localhost")
+DEFAULT_MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+DEFAULT_MQTT_USER = os.environ.get("MQTT_USER", "")
+DEFAULT_MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
+DEFAULT_DISCOVERY_PREFIX = os.environ.get("MQTT_DISCOVERY_PREFIX", "homeassistant")
+DEFAULT_WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
+
+# Optional Home Assistant REST API integration for button trigger
+DEFAULT_HA_URL = os.environ.get("HA_URL", "")  # e.g. "http://10.0.0.100:8123"
+DEFAULT_HA_TOKEN = os.environ.get("HA_TOKEN", "")  # Long-Lived Access Token
+DEFAULT_TRIGGER_BUTTON = os.environ.get(
+    "HA_TRIGGER_BUTTON", "button.garage_smart_garage_garage_door_trigger"
+)
+
+# Topic Base
+BASE_TOPIC = "garage_camera"
+AVAILABILITY_TOPIC = f"{BASE_TOPIC}/status"
+STATE_TOPIC = f"{BASE_TOPIC}/door/state"
+POSITION_TOPIC = f"{BASE_TOPIC}/door/position"
+COMMAND_TOPIC = f"{BASE_TOPIC}/door/set"
+TRIGGER_TOPIC = f"{BASE_TOPIC}/trigger"
+SCAN_TOPIC = f"{BASE_TOPIC}/scan"
+CALIBRATE_CLOSED_TOPIC = f"{BASE_TOPIC}/calibrate/closed"
+CALIBRATE_OPEN_TOPIC = f"{BASE_TOPIC}/calibrate/open"
+CALIBRATE_RESULT_TOPIC = f"{BASE_TOPIC}/calibrate/result"
+STATUS_DISABLED_SET_TOPIC = f"{BASE_TOPIC}/status_disabled/set"
+STATUS_DISABLED_STATE_TOPIC = f"{BASE_TOPIC}/status_disabled/state"
+POLL_INTERVAL_TOPIC = f"{BASE_TOPIC}/door/poll_interval"
+ATTRIBUTES_TOPIC = f"{BASE_TOPIC}/door/attributes"
+CONFIDENCE_TOPIC = f"{BASE_TOPIC}/door/confidence"
+INFERENCE_TOPIC = f"{BASE_TOPIC}/door/inference_ms"
+IMAGE_TOPIC = f"{BASE_TOPIC}/annotated/image"
+MOTION_TOPIC = f"{BASE_TOPIC}/motion/detected"
+
+# Scrypted MQTT plugin topic for motion detection
+# Scrypted's MQTT plugin publishes device property changes to:
+#   scrypted/device/{deviceId}/property/{propertyName}
+# We subscribe to the raw per-camera topic /{camera_id}/motionDetected,
+# which publishes "true" or "false". Supports multiple camera IDs.
+_RAW_DEVICE_IDS = os.environ.get("SCRYPTED_MOTION_DEVICE_IDS", "34")
+SCRYPTED_MOTION_DEVICE_IDS = [
+    int(x.strip()) for x in _RAW_DEVICE_IDS.split(",") if x.strip()
+]
+SCRYPTED_MOTION_TOPICS = [
+    f"/{did}/motionDetected" for did in SCRYPTED_MOTION_DEVICE_IDS
+]
+
+# Polling intervals
+IDLE_INTERVAL = float(os.environ.get("POLL_INTERVAL_IDLE", "3.0"))  # Seconds when stationary
+MOVING_INTERVAL = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))  # Seconds when moving
+TRIGGER_FAST_POLL_DURATION = float(os.environ.get("TRIGGER_FAST_POLL_DURATION", "30.0"))  # Fast mode duration after button trigger or motion

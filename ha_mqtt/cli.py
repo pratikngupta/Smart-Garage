@@ -1,0 +1,129 @@
+"""CLI entrypoint for the Home Assistant MQTT bridge (python -m ha_mqtt)."""
+import argparse
+import sys
+
+# Ensure standard output and error are flushed immediately to Docker logs
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
+
+from snapshot import DEFAULT_WEBHOOK_URL  # noqa: E402
+
+from .bridge import HomeAssistantMQTTBridge  # noqa: E402
+from .config import (  # noqa: E402
+    DEFAULT_DISCOVERY_PREFIX,
+    DEFAULT_HA_TOKEN,
+    DEFAULT_HA_URL,
+    DEFAULT_MQTT_BROKER,
+    DEFAULT_MQTT_PASSWORD,
+    DEFAULT_MQTT_PORT,
+    DEFAULT_MQTT_USER,
+    DEFAULT_TRIGGER_BUTTON,
+    DEFAULT_WEB_PORT,
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run Garage Door Camera tracker as a Home Assistant MQTT Bridge."
+    )
+    parser.add_argument(
+        "--broker",
+        default=DEFAULT_MQTT_BROKER,
+        help=f"MQTT broker hostname/IP (default: {DEFAULT_MQTT_BROKER})",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_MQTT_PORT,
+        help=f"MQTT broker port (default: {DEFAULT_MQTT_PORT})",
+    )
+    parser.add_argument(
+        "--user",
+        default=DEFAULT_MQTT_USER,
+        help="MQTT username",
+    )
+    parser.add_argument(
+        "--password",
+        default=DEFAULT_MQTT_PASSWORD,
+        help="MQTT password",
+    )
+    parser.add_argument(
+        "--url",
+        default=DEFAULT_WEBHOOK_URL,
+        help="Scrypted camera webhook URL",
+    )
+    parser.add_argument(
+        "--discovery-prefix",
+        default=DEFAULT_DISCOVERY_PREFIX,
+        help=f"HA discovery prefix (default: {DEFAULT_DISCOVERY_PREFIX})",
+    )
+    parser.add_argument(
+        "--ha-url",
+        default=DEFAULT_HA_URL,
+        help="Home Assistant URL (e.g. http://10.0.0.100:8123) for button triggers",
+    )
+    parser.add_argument(
+        "--ha-token",
+        default=DEFAULT_HA_TOKEN,
+        help="Home Assistant Long-Lived Access Token for button triggers",
+    )
+    parser.add_argument(
+        "--trigger-button",
+        default=DEFAULT_TRIGGER_BUTTON,
+        help=f"HA button entity to press (default: {DEFAULT_TRIGGER_BUTTON})",
+    )
+    parser.add_argument(
+        "--no-camera",
+        action="store_true",
+        help="Disable streaming annotated JPEG to HA camera entity",
+    )
+    parser.add_argument(
+        "--web-port",
+        type=int,
+        default=DEFAULT_WEB_PORT,
+        help=f"Port for real-time web dashboard (default: {DEFAULT_WEB_PORT})",
+    )
+    parser.add_argument(
+        "--no-web",
+        action="store_true",
+        help="Disable embedded web dashboard",
+    )
+
+    args = parser.parse_args()
+
+    print("\n" + "=" * 60, flush=True)
+    print("   GARAGE CAMERA VISION TRACKER - HOME ASSISTANT BRIDGE", flush=True)
+    print("=" * 60, flush=True)
+    print(f"  MQTT Broker        : {args.broker}:{args.port}", flush=True)
+    print(f"  Camera Webhook     : {args.url}", flush=True)
+    print(f"  Discovery Prefix   : {args.discovery_prefix}", flush=True)
+    print(f"  Publish Camera Feed: {not args.no_camera}", flush=True)
+    print(f"  Web Dashboard Port : {args.web_port if not args.no_web else 'Disabled'}", flush=True)
+    if args.ha_url:
+        print(f"  HA Control URL     : {args.ha_url}", flush=True)
+        print(f"  HA Trigger Button  : {args.trigger_button}", flush=True)
+    print("=" * 60 + "\n", flush=True)
+
+    bridge = HomeAssistantMQTTBridge(
+        broker=args.broker,
+        port=args.port,
+        username=args.user,
+        password=args.password,
+        webhook_url=args.url,
+        discovery_prefix=args.discovery_prefix,
+        publish_camera=not args.no_camera,
+        ha_url=args.ha_url,
+        ha_token=args.ha_token,
+        trigger_button=args.trigger_button,
+        web_port=args.web_port,
+        enable_web=not args.no_web,
+    )
+
+    bridge.connect()
+    bridge.run()
+
+
+if __name__ == "__main__":
+    main()

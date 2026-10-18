@@ -1,0 +1,128 @@
+"""Live ArUco-based calibration handlers (CLOSED baseline & OPEN limit)."""
+import json
+import sys
+
+import cv2
+import numpy as np
+
+from snapshot import take_snapshot
+
+from .config import CALIBRATE_RESULT_TOPIC
+from detector import _ARUCO_DETECTOR, load_calibration, save_calibration
+
+
+def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
+    """Captures frame, detects ArUco marker, updates closed baseline and corridor."""
+    try:
+        img_path = take_snapshot(
+            base_url=webhook_url,
+            output_dir="snapshots",
+            custom_filename="ha_live.jpg",
+            timeout=5,
+        )
+        img = cv2.imread(str(img_path))
+        if img is None or _ARUCO_DETECTOR is None:
+            err_msg = "Camera snapshot read error during calibration"
+            print(f"[!] {err_msg}", file=sys.stderr)
+            client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": False, "error": err_msg, "action": "calibrate_closed"}),
+                qos=1,
+            )
+            return
+
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+        if ids is None or len(ids) == 0:
+            err_msg = "No ArUco marker ID 0 found in frame for closed calibration"
+            print(f"[!] {err_msg}", file=sys.stderr)
+            client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": False, "error": err_msg, "action": "calibrate_closed"}),
+                qos=1,
+            )
+            return
+
+        h_img, w_img = img.shape[:2]
+        c = corners[0][0]
+        cx = int(round(float(np.mean(c[:, 0]))))
+        cy = int(round(float(np.mean(c[:, 1]))))
+        tag_w = int(round(float(np.max(c[:, 0]) - np.min(c[:, 0]))))
+
+        margin_px = max(250, int(tag_w * 4.0))
+        x_min = max(0.05, round((cx - margin_px) / float(w_img), 3))
+        x_max = min(0.95, round((cx + margin_px) / float(w_img), 3))
+        y_max = min(0.98, round((cy + int(tag_w * 1.5)) / float(h_img), 3))
+
+        updates = {
+            "reference_resolution": [w_img, h_img],
+            "y_closed": cy,
+            "corridor_x_min_ratio": x_min,
+            "corridor_x_max_ratio": x_max,
+            "corridor_y_max_ratio": y_max,
+            "door_frame_left": max(50, cx - int(tag_w * 8.0)),
+            "door_frame_right": min(w_img - 50, cx + int(tag_w * 8.0)),
+            "door_frame_floor": min(h_img - 20, cy + int(tag_w * 1.5)),
+        }
+        save_calibration(updates)
+        smoother.reset()
+        print(f"[✓] Calibrated CLOSED baseline at Y={cy}px (corridor X: {x_min}-{x_max})", flush=True)
+
+        client.publish(
+            CALIBRATE_RESULT_TOPIC,
+            json.dumps({"success": True, "action": "calibrate_closed", "y_closed": cy, "corridor_x": [x_min, x_max]}),
+            qos=1,
+        )
+        wake_event.set()
+    except Exception as err:
+        print(f"[!] Error during closed calibration: {err}", file=sys.stderr)
+        client.publish(
+            CALIBRATE_RESULT_TOPIC,
+            json.dumps({"success": False, "error": str(err), "action": "calibrate_closed"}),
+            qos=1,
+        )
+
+
+def calibrate_open(client, smoother, webhook_url: str, wake_event) -> None:
+    """Captures frame, detects ArUco marker or calculates ceiling limit, updates open baseline."""
+    try:
+        img_path = take_snapshot(
+            base_url=webhook_url,
+            output_dir="snapshots",
+            custom_filename="ha_live.jpg",
+            timeout=5,
+        )
+        img = cv2.imread(str(img_path))
+        calib = load_calibration()
+        y_closed = calib.get("y_closed", 796)
+
+        y_open = max(180, int(y_closed - 550))
+        if img is not None and _ARUCO_DETECTOR is not None:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+            if ids is not None and len(ids) > 0:
+                c = corners[0][0]
+                y_open = int(round(float(np.mean(c[:, 1]))))
+
+        updates = {
+            "y_open": y_open,
+            "corridor_y_min_ratio": max(0.05, round(y_open / 1296.0 - 0.05, 3)),
+            "door_frame_header": y_open,
+        }
+        save_calibration(updates)
+        smoother.reset()
+        print(f"[✓] Calibrated OPEN limit at Y={y_open}px (travel: {y_closed - y_open}px)", flush=True)
+
+        client.publish(
+            CALIBRATE_RESULT_TOPIC,
+            json.dumps({"success": True, "action": "calibrate_open", "y_open": y_open}),
+            qos=1,
+        )
+        wake_event.set()
+    except Exception as err:
+        print(f"[!] Error during open calibration: {err}", file=sys.stderr)
+        client.publish(
+            CALIBRATE_RESULT_TOPIC,
+            json.dumps({"success": False, "error": str(err), "action": "calibrate_open"}),
+            qos=1,
+        )

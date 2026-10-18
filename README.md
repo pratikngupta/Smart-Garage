@@ -68,7 +68,7 @@ A ready-to-print full-page template is provided in both vector PDF and 300 DPI h
 
 ## Calibration Tool (`calibrate.py`)
 
-Calibration is stored in `calibration.json` and automatically hot-reloaded by `detector.py`, `ha_mqtt.py`, and the web dashboard without needing container restarts.
+Calibration is stored in `calibration.json` and automatically hot-reloaded by `detector.py`, `ha_mqtt/ package`, and the web dashboard without needing container restarts.
 
 ```bash
 # 1. Interactive step-by-step wizard
@@ -139,7 +139,7 @@ Sample output:
 
 ## Home Assistant Integration (MQTT Auto-Discovery)
 
-The bridge script [ha_mqtt.py](file:///Users/pratik/Developer/garage-camera/ha_mqtt.py) publishes standard MQTT Auto-Discovery topics so Home Assistant automatically creates the entities with **zero manual YAML configuration**.
+The bridge package [ha_mqtt/](file:///Users/pratik/Developer/garage-camera/ha_mqtt) publishes standard MQTT Auto-Discovery topics so Home Assistant automatically creates the entities with **zero manual YAML configuration**.
 
 ### Entities Created in Home Assistant:
 1. **`cover.garage_door`**:
@@ -164,7 +164,7 @@ The bridge script [ha_mqtt.py](file:///Users/pratik/Developer/garage-camera/ha_m
 
 #### Option A: Running with Python
 ```bash
-./.venv/bin/python ha_mqtt.py \
+./.venv/bin/python -m ha_mqtt \
   --broker 10.0.0.100 \
   --user homeassistant \
   --password secret
@@ -175,7 +175,7 @@ Or pass via environment variables (or create `.env` from [.env.example](file:///
 export MQTT_BROKER="10.0.0.100"
 export MQTT_USER="homeassistant"
 export MQTT_PASSWORD="secret"
-./.venv/bin/python ha_mqtt.py
+./.venv/bin/python -m ha_mqtt
 ```
 
 #### Option B: Running with Docker / Docker Compose (Includes MQTT Broker)
@@ -221,7 +221,7 @@ When the Scrypted MQTT Plugin is configured, motion events from **any configured
 Scrypted Cameras ──publishes──▶ Mosquitto broker
   (device 34, 41, 42)         /34/motionDetected, /41/motionDetected, /42/motionDetected
                                        │
-                            ha_mqtt.py subscribes to ALL configured devices
+                            ha_mqtt/ package subscribes to ALL configured devices
                                        │
                               triggers fast polling (0.8s intervals)
                                        │

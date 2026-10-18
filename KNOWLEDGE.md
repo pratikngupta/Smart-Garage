@@ -16,7 +16,7 @@ flowchart TD
     Det --> Telemetry[GLOBAL_STATE in web_dashboard.py]
     
     subgraph Services
-        Bridge[ha_mqtt.py: MQTT Bridge Loop]
+        Bridge[ha_mqtt/ package: MQTT Bridge Loop]
         Web[web_dashboard.py: FastAPI & Uvicorn]
     end
 
@@ -42,7 +42,7 @@ flowchart TD
 
 ## 2. Core Modules & Responsibilities
 
-### `ha_mqtt.py` (Primary Production Service)
+### `ha_mqtt/ package` (Primary Production Service)
 - **Role**: Main background runner and Home Assistant integration bridge.
 - **MQTT Auto-Discovery**: Automatically configures Home Assistant entities:
   - `cover.garage_camera_vision` (states: closed/open/opening/closing, 0–100% position)
@@ -199,7 +199,7 @@ npm run build    # Compiles into frontend/dist/
 npm run lint     # Oxlint static analysis
 
 # 3. Running Services Locally
-python ha_mqtt.py                       # Runs full MQTT bridge + embedded dashboard
+python -m ha_mqtt                       # Runs full MQTT bridge + embedded dashboard
 python web_dashboard.py --port 8080     # Runs standalone dashboard with updater
 
 # 4. Running with Docker Compose
