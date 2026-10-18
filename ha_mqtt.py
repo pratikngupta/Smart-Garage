@@ -90,7 +90,7 @@ SCRYPTED_MOTION_DEVICE_IDS = [
     int(x.strip()) for x in _RAW_DEVICE_IDS.split(",") if x.strip()
 ]
 SCRYPTED_MOTION_TOPICS = [
-    f"scrypted/device/{did}/property/motionDetected" for did in SCRYPTED_MOTION_DEVICE_IDS
+    f"/{did}/motionDetected" for did in SCRYPTED_MOTION_DEVICE_IDS
 ]
 # Polling intervals
 IDLE_INTERVAL = float(os.environ.get("POLL_INTERVAL_IDLE", "3.0"))  # Seconds when stationary

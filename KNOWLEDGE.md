@@ -32,7 +32,7 @@ flowchart TD
     subgraph Motion Detection
         ScryptedMQTT[Scrypted MQTT Plugin]
         ScryptedMQTT -->|publishes| Mosquitto[mosquitto:1883]
-        Mosquitto -->|scrypted/device/{id}/property/motionDetected| Bridge
+        Mosquitto -->|/{id}/motionDetected| Bridge
     end
 
     Bridge -.->|Auto-triggers fast polling on motion| Det
@@ -61,7 +61,7 @@ flowchart TD
   - `POLL_INTERVAL_MOVING` (default: `0.8s`): Engaged during active door movement or for `TRIGGER_FAST_POLL_DURATION` (`30.0s`) after an actuator button press or motion detection event.
   - Uses an interruptible `threading.Event` (`wake_event`) to immediately wake from sleep when an external command is received.
 - **Motion Detection via Scrypted MQTT Plugin (Multi-Camera)**:
-  - Subscribes to `scrypted/device/{id}/property/motionDetected` for **all** device IDs listed in `SCRYPTED_MOTION_DEVICE_IDS` (comma-separated)
+  - Subscribes to `/{id}/motionDetected` for **all** device IDs listed in `SCRYPTED_MOTION_DEVICE_IDS` (comma-separated)
   - When any Scrypted camera publishes `true` (motion detected), the bridge:
     1. Publishes `"detected"` to `garage_camera/motion/detected`
     2. Publishes `"detected"` to `garage_camera/motion/device/{id}` (per-camera topic)
@@ -145,7 +145,7 @@ flowchart TD
 | `garage_camera/calibrate/result` | Bridge → Broker | JSON status report of calibration execution |
 | `garage_camera/status_disabled/set` | Broker → Bridge | Sets disabled override (`ON` / `OFF`) |
 | `garage_camera/status_disabled/state` | Broker → Bridge | Retained state of disabled override (`ON` / `OFF`) |
-| `scrypted/device/{id}/property/motionDetected` | Scrypted → Broker | Motion state (`true` / `false`) — subscribed by bridge for all configured device IDs |
+|| `{id}/motionDetected` | Scrypted → Broker | Motion state (`true` / `false`) — subscribed by bridge for all configured device IDs |
 | `garage_camera/motion/device/{id}` | Bridge → Broker | Per-camera motion state (`detected` / `clear`) — one topic per Scrypted device |
 
 ---

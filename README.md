@@ -219,7 +219,7 @@ When the Scrypted MQTT Plugin is configured, motion events from **any configured
 
 ```
 Scrypted Cameras ──publishes──▶ Mosquitto broker
-  (device 34, 41, 42)         scrypted/device/{34,41,42}/property/motionDetected
+  (device 34, 41, 42)         /34/motionDetected, /41/motionDetected, /42/motionDetected
                                        │
                             ha_mqtt.py subscribes to ALL configured devices
                                        │
@@ -239,7 +239,7 @@ Scrypted Cameras ──publishes──▶ Mosquitto broker
    ```bash
    SCRYPTED_MOTION_DEVICE_IDS=34,41,42
    ```
-   Find your camera device IDs in the Scrypted Devices list. Each camera publishes to `scrypted/device/{id}/property/motionDetected`.
+   Find your camera device IDs in the Scrypted Devices list. Each camera publishes to `/{id}/motionDetected`.
 
 3. **Add the environment variable** to your `.env` (comma-separated device IDs):
    ```bash
@@ -248,7 +248,7 @@ Scrypted Cameras ──publishes──▶ Mosquitto broker
 
 ### What Happens on Motion
 
-1. Scrypted camera(s) detect motion → publish `true` to `scrypted/device/{id}/property/motionDetected` for each active device
+1. Scrypted camera(s) detect motion → publish `true` to `/{id}/motionDetected` for each active device
 2. Our app subscribes to ALL configured device topics, receives `true`
 3. Publishes `"detected"` to `garage_camera/motion/detected` (available as `binary_sensor.garage_camera_motion` in HA)
 4. Engages fast polling for `TRIGGER_FAST_POLL_DURATION` (default `30s`)
@@ -265,7 +265,7 @@ Verify Scrypted is publishing to the broker:
 docker exec -it garage_mosquitto mosquitto_sub -t "scrypted/#" -v
 ```
 
-Then trigger motion in Scrypted and confirm you see messages on `scrypted/device/{id}/property/motionDetected`.
+Then trigger motion in Scrypted and confirm you see messages on `/{id}/motionDetected`.
 
 ---
 
