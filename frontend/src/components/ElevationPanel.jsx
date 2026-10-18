@@ -17,6 +17,7 @@ export function ElevationPanel({
   const percent = data.open_percent ?? 0;
   const lift = (percent / 100) * 78;
   const fastActive = Boolean(data.is_fast_mode) || (data.fast_remaining_sec ?? 0) > 0;
+  const doorActive = isOperating || st.key === 'moving';
   const [armed, setArmed] = useState(false);
 
   // Armed confirm state disarms itself after 4s
@@ -99,7 +100,7 @@ export function ElevationPanel({
           </div>
         </div>
 
-        <div className={`door-stage ${st.key === 'muted' ? 'muted' : ''}`}>
+        <div className={`door-stage${st.key === 'muted' ? ' muted' : ''}${doorActive ? ' operating' : ''}`}>
           <div className="stage-ruler" aria-hidden="true">
             {[100, 75, 50, 25, 0].map((v) => (
               <span className="ruler-item" key={v}>

@@ -1,7 +1,9 @@
 /* ============================================================
-   Garage Vision — powder-coat industrial HMI
+   Garage Vision — powder-coat industrial HMI, atmospheric
    One accent (safety amber) = actionable / in motion.
    Pilot lamps carry state. Seams carry structure.
+   Ambient light washes simulate overhead bay lighting.
+   Blueprint grid grounds the composition.
    ============================================================ */
 
 /* ---------- Shell ---------- */
@@ -13,6 +15,8 @@
   flex-direction: column;
   gap: 10px;
   min-height: 100vh;
+  position: relative;
+  z-index: 1;
 }
 
 /* ---------- Status rail ---------- */
@@ -26,6 +30,25 @@
   border: 1px solid var(--seam);
   border-radius: var(--radius);
   padding: 9px 14px;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Top-edge glow on the status rail — simulated overhead light */
+.status-rail::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg,
+    transparent 0%,
+    rgba(255, 176, 32, 0.12) 20%,
+    rgba(255, 176, 32, 0.2) 50%,
+    rgba(255, 176, 32, 0.12) 80%,
+    transparent 100%
+  );
 }
 
 .rail-brand {
@@ -46,9 +69,9 @@
 
 .brand-name {
   font-family: var(--font-display);
-  font-weight: 800;
-  font-size: 19px;
-  letter-spacing: 0.01em;
+  font-weight: 400;
+  font-size: 16px;
+  letter-spacing: 0.04em;
   line-height: 1;
   color: var(--text-1);
 }
@@ -96,7 +119,8 @@
 .rail-clock {
   font-family: var(--font-mono);
   font-size: 12px;
-  color: var(--text-2);
+  font-weight: 400;
+  color: var(--text-3);
   font-variant-numeric: tabular-nums;
 }
 
@@ -123,12 +147,17 @@
   border-radius: var(--radius);
   cursor: pointer;
   text-decoration: none;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  position: relative;
 }
 
 .btn:hover:not(:disabled) {
   background: var(--steel-800);
   border-color: var(--steel-750);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .btn:disabled {
@@ -149,11 +178,13 @@
   background: var(--safety);
   border-color: var(--safety);
   color: #171204;
+  box-shadow: 0 0 12px var(--safety-dim);
 }
 
 .btn-armed:hover:not(:disabled) {
   background: #ffc14d;
   border-color: #ffc14d;
+  box-shadow: 0 0 18px var(--safety-glow);
 }
 
 .btn-operate {
@@ -169,6 +200,22 @@
   grid-template-columns: minmax(380px, 5fr) 7fr;
   gap: 10px;
   align-items: stretch;
+  position: relative;
+}
+
+/* Ambient wash behind the hero band */
+.hero-band::before {
+  content: '';
+  position: absolute;
+  inset: -20px;
+  background: radial-gradient(ellipse 60% 80% at 30% 50%, var(--ambient-top), transparent);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.hero-band > * {
+  position: relative;
+  z-index: 1;
 }
 
 /* ---------- Panels ---------- */
@@ -180,6 +227,32 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+  position: relative;
+  /* Staggered entrance */
+  animation: panelIn 0.4s ease-out both;
+}
+
+.panel:nth-child(1) { animation-delay: 0.05s; }
+.panel:nth-child(2) { animation-delay: 0.12s; }
+.panel:nth-child(3) { animation-delay: 0.2s; }
+.panel:nth-child(4) { animation-delay: 0.28s; }
+
+/* Top-edge seam highlight */
+.panel::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg,
+    transparent,
+    var(--seam-glow) 15%,
+    var(--seam-glow) 85%,
+    transparent
+  );
+  z-index: 2;
+  pointer-events: none;
 }
 
 .panel-head {
@@ -189,14 +262,16 @@
   gap: 12px;
   padding: 11px 14px;
   border-bottom: 1px solid var(--seam-dim);
+  position: relative;
 }
 
 .panel-title {
-  font-family: var(--font-display);
+  font-family: var(--font-body);
   font-weight: 600;
-  font-size: 16px;
-  letter-spacing: 0.01em;
-  color: var(--text-1);
+  font-size: 13px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-3);
   margin: 0;
   line-height: 1;
 }
@@ -240,23 +315,42 @@
   min-width: 0;
 }
 
+/* Hero numeral — the large percentage */
 .hero-numeral {
   display: flex;
   align-items: baseline;
   gap: 4px;
   font-family: var(--font-display);
-  font-weight: 800;
-  font-size: clamp(60px, 6.5vw, 100px);
+  font-weight: 400;
+  font-size: clamp(52px, 5.5vw, 88px);
   line-height: 0.9;
   letter-spacing: 0;
   color: var(--text-1);
   font-variant-numeric: tabular-nums;
+  position: relative;
+}
+
+/* Subtle amber backlight behind the numeral */
+.hero-numeral::after {
+  content: '';
+  position: absolute;
+  top: 10%;
+  left: 0;
+  width: 70%;
+  height: 80%;
+  background: radial-gradient(ellipse at center, var(--safety-dim), transparent 70%);
+  filter: blur(20px);
+  pointer-events: none;
+  opacity: 0.3;
+  z-index: -1;
 }
 
 .hero-numeral .unit {
-  font-size: 0.32em;
-  font-weight: 600;
+  font-size: 0.28em;
+  font-weight: 400;
   color: var(--text-3);
+  font-family: var(--font-body);
+  letter-spacing: 0.05em;
 }
 
 .elevation-headline {
@@ -293,6 +387,7 @@
   color: var(--safety);
   min-height: 14px;
   overflow-wrap: anywhere;
+  transition: color 0.3s ease;
 }
 
 .command-line.error {
@@ -310,6 +405,23 @@
   border-radius: var(--radius);
   display: flex;
   flex-shrink: 0;
+  overflow: hidden;
+}
+
+/* Amber glow when door is operating */
+.door-stage.operating::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius);
+  box-shadow: inset 0 0 30px var(--safety-dim), 0 0 20px var(--safety-dim);
+  pointer-events: none;
+  animation: doorGlow 2s ease-in-out infinite;
+}
+
+@keyframes doorGlow {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
 }
 
 .door-stage.muted {
@@ -358,6 +470,31 @@
   border-bottom: 1px solid var(--seam);
 }
 
+/* Subtle vertical track lines */
+.stage-frame::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 14px;
+  width: 1px;
+  background: linear-gradient(to bottom, transparent, var(--seam-dim) 20%, var(--seam-dim) 80%, transparent);
+  z-index: 1;
+  pointer-events: none;
+}
+
+.stage-frame::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 14px;
+  width: 1px;
+  background: linear-gradient(to bottom, transparent, var(--seam-dim) 20%, var(--seam-dim) 80%, transparent);
+  z-index: 1;
+  pointer-events: none;
+}
+
 .stage-floor {
   position: absolute;
   bottom: 0;
@@ -395,11 +532,23 @@
 
 .slat {
   flex: 1;
-  background: #1b2026;
+  background: linear-gradient(90deg, #1e2329 0%, #232830 50%, #1e2329 100%);
   border: 1px solid #2a313b;
   border-radius: 1px;
   position: relative;
   min-height: 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.02);
+}
+
+/* Subtle horizontal rib on each slat */
+.slat::before {
+  content: '';
+  position: absolute;
+  top: 40%;
+  left: 4px;
+  right: 4px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.03);
 }
 
 .tag-chip {
@@ -412,7 +561,7 @@
   font-weight: 600;
   letter-spacing: 0.04em;
   color: var(--safety);
-  background: rgba(255, 176, 32, 0.1);
+  background: var(--safety-dim);
   border: 1px solid rgba(255, 176, 32, 0.4);
   border-radius: 1px;
   padding: 1px 4px;
@@ -427,6 +576,25 @@
   border: 1px solid var(--seam);
   border-radius: var(--radius);
   overflow: hidden;
+  position: relative;
+}
+
+/* Top-edge glow on telemetry */
+.telemetry-rail::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg,
+    transparent,
+    var(--seam-glow) 10%,
+    var(--seam-glow) 90%,
+    transparent
+  );
+  z-index: 2;
+  pointer-events: none;
 }
 
 .tele-cell {
@@ -436,6 +604,7 @@
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  position: relative;
 }
 
 .tele-cell:first-child {
@@ -446,6 +615,8 @@
   font-size: 11px;
   font-weight: 500;
   color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .tele-value {
@@ -488,7 +659,7 @@
 .mode-chip.fast {
   color: var(--safety);
   border-color: rgba(255, 176, 32, 0.4);
-  background: rgba(255, 176, 32, 0.08);
+  background: var(--safety-dim);
 }
 
 /* ---------- Activity log ---------- */
@@ -512,6 +683,8 @@
   font-size: 10.5px;
   font-weight: 600;
   color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   border-bottom: 1px solid var(--seam);
   z-index: 1;
 }
@@ -594,11 +767,103 @@
   border-radius: var(--radius);
 }
 
+/* Vignette overlay */
+.feed-viewport::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at center, transparent 50%, rgba(0, 0, 0, 0.4) 100%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Scan line — subtle CRT-style horizontal sweep */
+.feed-viewport::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg,
+    transparent,
+    rgba(255, 176, 32, 0.06),
+    rgba(255, 176, 32, 0.1),
+    rgba(255, 176, 32, 0.06),
+    transparent
+  );
+  z-index: 3;
+  pointer-events: none;
+  animation: scanLine 4s linear infinite;
+}
+
+@keyframes scanLine {
+  0% { top: 0; }
+  100% { top: 100%; }
+}
+
 .feed-image {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+/* HUD corner marks — precision instrument aesthetic */
+.feed-viewport .hud-corners {
+  position: absolute;
+  inset: 8px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.hud-corner {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  border-color: rgba(255, 176, 32, 0.2);
+  border-style: solid;
+  border-width: 0;
+}
+
+.hud-corner.tl {
+  top: 0; left: 0;
+  border-top-width: 1px;
+  border-left-width: 1px;
+}
+
+.hud-corner.tr {
+  top: 0; right: 0;
+  border-top-width: 1px;
+  border-right-width: 1px;
+}
+
+.hud-corner.bl {
+  bottom: 0; left: 0;
+  border-bottom-width: 1px;
+  border-left-width: 1px;
+}
+
+.hud-corner.br {
+  bottom: 0; right: 0;
+  border-bottom-width: 1px;
+  border-right-width: 1px;
+}
+
+/* Timestamp overlay in bottom-left corner of feed */
+.feed-timestamp {
+  position: absolute;
+  bottom: 8px;
+  left: 12px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  z-index: 4;
+  pointer-events: none;
+  background: rgba(5, 6, 8, 0.6);
+  padding: 2px 6px;
+  border-radius: 1px;
 }
 
 .feed-tags {
@@ -610,6 +875,7 @@
   gap: 6px;
   align-items: flex-end;
   pointer-events: none;
+  z-index: 5;
 }
 
 .feed-tag {
@@ -661,6 +927,8 @@
 .feed-footer-label {
   font-size: 10.5px;
   color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .feed-footer-val {
@@ -758,5 +1026,9 @@
 
   .btn-operate {
     width: 100%;
+  }
+
+  .hero-numeral {
+    font-size: 56px;
   }
 }

@@ -53,9 +53,19 @@ export function CameraFeed({ data, connected }) {
             {data.lowlight && <span className="feed-tag ir">IR</span>}
             {connected && !data.tag_detected && <span className="feed-tag warn">TAG LOST</span>}
             {stale && <span className="feed-tag alert">STALE</span>}
+
+            {/* HUD corner marks — precision instrument aesthetic */}
+            <div className="hud-corners" aria-hidden="true">
+              <span className="hud-corner tl" />
+              <span className="hud-corner tr" />
+              <span className="hud-corner bl" />
+              <span className="hud-corner br" />
+            </div>
+
+            {/* Timestamp overlay */}
+            <div className="feed-timestamp">{lastTs ? new Date(lastTs).toLocaleTimeString([], { hour12: false }) : '--:--:--'}</div>
           </div>
         </div>
-
         <div className="feed-footer">
           <div className="feed-footer-item">
             <span className="feed-footer-label">Frame</span>

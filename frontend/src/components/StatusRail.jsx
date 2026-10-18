@@ -19,15 +19,15 @@ export function StatusRail({ data, connected, isTogglingStatus, onToggleStatusDi
 
       <div className="rail-status">
         <span className="lamp-group">
-          <span className={`lamp ${st.lamp !== 'off' ? `lamp-${st.lamp}` : ''}`} aria-hidden="true" />
+          <span className={`lamp ${st.lamp !== 'off' ? `lamp-${st.lamp} breathing` : ''}`} aria-hidden="true" />
           {st.label}
         </span>
         <span className="lamp-group">
-          <span className={`lamp ${connected ? 'lamp-green' : 'lamp-red'}`} aria-hidden="true" />
+          <span className={`lamp ${connected ? 'lamp-green breathing' : 'lamp-red'}`} aria-hidden="true" />
           {connected ? 'Camera online' : 'Camera link lost'}
         </span>
         <span className="lamp-group">
-          <span className={`lamp ${data.motion === 'motion_detected' ? 'lamp-red' : ''}`} aria-hidden="true" />
+          <span className={`lamp ${data.motion === 'motion_detected' ? 'lamp-red breathing' : ''}`} aria-hidden="true" />
           {data.motion === 'motion_detected' ? 'Motion detected' : 'No motion'}
         </span>
         <span className="rail-clock" title="Local time">
