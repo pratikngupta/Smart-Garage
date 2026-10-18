@@ -139,17 +139,23 @@ class DashboardState:
                 if d in self.ws_clients:
                     self.ws_clients.remove(d)
 
-    def trigger_fast_polling(self, duration: float = 30.0):
+    def trigger_fast_polling(self, duration: float = 30.0, source: str = "button"):
         with self.lock:
             self.fast_polling_until = max(self.fast_polling_until, time.time() + duration)
             self.current_poll_interval = self.poll_interval_moving
             self.polling_mode = "moving"
+            event_type = "motion" if source == "motion" else "trigger"
+            event_msg = (
+                f"Motion detected via camera - Switched to FAST polling ({duration:.0f}s)"
+                if source == "motion"
+                else f"Door button triggered - Switched to FAST polling ({duration:.0f}s)"
+            )
             self.events.insert(
                 0,
                 {
                     "time": datetime.now().strftime("%H:%M:%S"),
-                    "type": "trigger",
-                    "message": f"Door button triggered - Switched to FAST polling ({duration:.0f}s)",
+                    "type": event_type,
+                    "message": event_msg,
                     "status": self.status,
                 },
             )

@@ -35,6 +35,8 @@ services:
       - SCRYPTED_WEBHOOK_URL=${SCRYPTED_WEBHOOK_URL:-http://YOUR_SERVER_IP:11080/endpoint/@scrypted/webhook/public/34/YOUR_WEBHOOK_TOKEN}
       - POLL_INTERVAL_IDLE=${POLL_INTERVAL_IDLE:-3.0}
       - POLL_INTERVAL_MOVING=${POLL_INTERVAL_MOVING:-0.8}
+      # Scrypted MQTT motion detection (device ID from Scrypted console)
+      - SCRYPTED_MOTION_DEVICE_ID=${SCRYPTED_MOTION_DEVICE_ID:-34}
       # Optional Home Assistant trigger configuration
       - HA_URL=${HA_URL:-}
       - HA_TOKEN=${HA_TOKEN:-}

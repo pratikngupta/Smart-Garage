@@ -28,6 +28,14 @@ flowchart TD
     
     Web -->|WebSocket /api/ws| SPA[Vite React Dashboard :8080]
     SPA -->|REST API Actions| Web
+    
+    subgraph Motion Detection
+        ScryptedMQTT[Scrypted MQTT Plugin]
+        ScryptedMQTT -->|publishes| Mosquitto[mosquitto:1883]
+        Mosquitto -->|scrypted/device/{id}/property/motionDetected| Bridge
+    end
+
+    Bridge -.->|Auto-triggers fast polling on motion| Det
 ```
 
 ---
@@ -47,10 +55,18 @@ flowchart TD
   - `button.garage_camera_calibrate_closed` (calibrates closed floor baseline)
   - `button.garage_camera_calibrate_open` (calibrates open ceiling limit)
   - `switch.garage_camera_disable_status` (dawn sunlight / maintenance override)
+  - `binary_sensor.garage_camera_motion` (motion detection state: `detected` / `clear`)
 - **Dynamic Adaptive Polling**:
   - `POLL_INTERVAL_IDLE` (default: `3.0s`): Used when door is stationary.
-  - `POLL_INTERVAL_MOVING` (default: `0.8s`): Engaged during active door movement or for `TRIGGER_FAST_POLL_DURATION` (`30.0s`) after an actuator button press.
+  - `POLL_INTERVAL_MOVING` (default: `0.8s`): Engaged during active door movement or for `TRIGGER_FAST_POLL_DURATION` (`30.0s`) after an actuator button press or motion detection event.
   - Uses an interruptible `threading.Event` (`wake_event`) to immediately wake from sleep when an external command is received.
+- **Motion Detection via Scrypted MQTT Plugin**:
+  - Subscribes to `scrypted/device/{SCRYPTED_MOTION_DEVICE_ID}/property/motionDetected`
+  - When Scrypted publishes `true` (motion detected), the bridge:
+    1. Publishes `"detected"` to `garage_camera/motion/detected`
+    2. Calls `trigger_fast_polling(source="motion")` to engage high-frequency vision polling
+    3. Vision tracker captures camera frames at `POLL_INTERVAL_MOVING` intervals to determine if the door actually moved
+  - When Scrypted publishes `false` (motion cleared), publishes `"clear"` to the motion topic
 - **Resilience**: Features automatic MQTT reconnection with exponential retry backoff, and sets MQTT Last Will and Testament (LWT) for availability monitoring.
 
 ### `web_dashboard.py` (FastAPI Server & Telemetry Engine)
@@ -107,24 +123,26 @@ flowchart TD
 
 ## 3. MQTT Topic Reference
 
-| Topic | Type | Description |
+| Topic | Direction | Description |
 |---|---|---|
-| `garage_camera/status` | Bridge -> Broker | LWT Availability (`online` / `offline`), retained |
-| `garage_camera/door/state` | Bridge -> Broker | Door state (`closed`, `open`, `opening`, `closing`) |
-| `garage_camera/door/position` | Bridge -> Broker | Integer position (`0` to `100` %) |
-| `garage_camera/door/confidence` | Bridge -> Broker | Detection confidence percentage (`0.0` to `100.0` %) |
-| `garage_camera/door/inference_ms` | Bridge -> Broker | Detection inference latency in milliseconds |
-| `garage_camera/door/poll_interval` | Bridge -> Broker | Current polling frequency in seconds (`0.8` or `3.0`) |
-| `garage_camera/door/attributes` | Bridge -> Broker | JSON diagnostic metadata |
-| `garage_camera/annotated/image` | Bridge -> Broker | Live annotated JPEG camera feed |
-| `garage_camera/door/set` | Broker -> Bridge | Actuator commands (`OPEN`, `CLOSE`, `STOP`) |
-| `garage_camera/trigger` | Broker -> Bridge | External button trigger notification (engages fast polling) |
-| `garage_camera/scan` | Broker -> Bridge | Triggers immediate camera snapshot & detection |
-| `garage_camera/calibrate/closed` | Broker -> Bridge | Calibrates current position as closed baseline |
-| `garage_camera/calibrate/open` | Broker -> Bridge | Calibrates current position as open limit |
-| `garage_camera/calibrate/result` | Bridge -> Broker | JSON status report of calibration execution |
-| `garage_camera/status_disabled/set` | Broker -> Bridge | Sets disabled override (`ON` / `OFF`) |
-| `garage_camera/status_disabled/state` | Broker -> Broker | Retained state of disabled override (`ON` / `OFF`) |
+| `garage_camera/status` | Bridge → Broker | LWT Availability (`online` / `offline`), retained |
+| `garage_camera/door/state` | Bridge → Broker | Door state (`closed`, `open`, `opening`, `closing`) |
+| `garage_camera/door/position` | Bridge → Broker | Integer position (`0` to `100` %) |
+| `garage_camera/door/confidence` | Bridge → Broker | Detection confidence percentage (`0.0` to `100.0` %) |
+| `garage_camera/door/inference_ms` | Bridge → Broker | Detection inference latency in milliseconds |
+| `garage_camera/door/poll_interval` | Bridge → Broker | Current polling frequency in seconds (`0.8` or `3.0`) |
+| `garage_camera/door/attributes` | Bridge → Broker | JSON diagnostic metadata |
+| `garage_camera/annotated/image` | Bridge → Broker | Live annotated JPEG camera feed |
+| `garage_camera/motion/detected` | Bridge → Broker | Motion state (`detected` / `clear`), retained |
+| `garage_camera/door/set` | Broker → Bridge | Actuator commands (`OPEN`, `CLOSE`, `STOP`) |
+| `garage_camera/trigger` | Broker → Bridge | External button trigger notification (engages fast polling) |
+| `garage_camera/scan` | Broker → Bridge | Triggers immediate camera snapshot & detection |
+| `garage_camera/calibrate/closed` | Broker → Bridge | Calibrates current position as closed baseline |
+| `garage_camera/calibrate/open` | Broker → Bridge | Calibrates current position as open limit |
+| `garage_camera/calibrate/result` | Bridge → Broker | JSON status report of calibration execution |
+| `garage_camera/status_disabled/set` | Broker → Bridge | Sets disabled override (`ON` / `OFF`) |
+| `garage_camera/status_disabled/state` | Broker → Bridge | Retained state of disabled override (`ON` / `OFF`) |
+| `scrypted/device/{id}/property/motionDetected` | Scrypted → Broker | Motion state (`true` / `false`) — subscribed by bridge |
 
 ---
 
@@ -151,9 +169,10 @@ flowchart TD
 | `MQTT_PASSWORD` | `""` | MQTT password |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant MQTT discovery prefix |
 | `SCRYPTED_WEBHOOK_URL` | *(internal)* | Scrypted camera snapshot webhook endpoint |
+| `SCRYPTED_MOTION_DEVICE_ID` | `34` | Scrypted camera device ID for motion detection (find in Scrypted Devices list) |
 | `POLL_INTERVAL_IDLE` | `3.0` | Polling frequency (seconds) when stationary |
 | `POLL_INTERVAL_MOVING` | `0.8` | Polling frequency (seconds) during active movement |
-| `TRIGGER_FAST_POLL_DURATION` | `30.0` | Duration (seconds) of fast polling after actuator trigger |
+| `TRIGGER_FAST_POLL_DURATION` | `30.0` | Duration (seconds) of fast polling after actuator trigger or motion detection |
 | `WEB_PORT` | `8080` | HTTP port for FastAPI & React dashboard |
 | `HA_URL` | `""` | Optional Home Assistant URL (e.g. `http://10.0.0.100:8123`) |
 | `HA_TOKEN` | `""` | Long-lived access token for HA REST API button trigger |

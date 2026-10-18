@@ -79,11 +79,18 @@ ATTRIBUTES_TOPIC = f"{BASE_TOPIC}/door/attributes"
 CONFIDENCE_TOPIC = f"{BASE_TOPIC}/door/confidence"
 INFERENCE_TOPIC = f"{BASE_TOPIC}/door/inference_ms"
 IMAGE_TOPIC = f"{BASE_TOPIC}/annotated/image"
+MOTION_TOPIC = f"{BASE_TOPIC}/motion/detected"
+
+# Scrypted MQTT plugin topic for motion detection
+# Scrypted's MQTT plugin publishes device property changes to:
+#   scrypted/device/{deviceId}/property/{propertyName}
+SCRYPTED_MOTION_DEVICE_ID = os.environ.get("SCRYPTED_MOTION_DEVICE_ID", "34")
+SCRYPTED_MOTION_TOPIC = f"scrypted/device/{SCRYPTED_MOTION_DEVICE_ID}/property/motionDetected"
 
 # Polling intervals
 IDLE_INTERVAL = float(os.environ.get("POLL_INTERVAL_IDLE", "3.0"))  # Seconds when stationary
 MOVING_INTERVAL = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))  # Seconds when moving
-TRIGGER_FAST_POLL_DURATION = float(os.environ.get("TRIGGER_FAST_POLL_DURATION", "30.0"))  # Fast mode duration after button trigger
+TRIGGER_FAST_POLL_DURATION = float(os.environ.get("TRIGGER_FAST_POLL_DURATION", "30.0"))  # Fast mode duration after button trigger or motion
 
 
 class HomeAssistantMQTTBridge:
@@ -152,11 +159,23 @@ class HomeAssistantMQTTBridge:
         self.commanded_state: Optional[str] = None
         self.commanded_until = 0.0
 
-    def trigger_fast_polling(self, duration: float = TRIGGER_FAST_POLL_DURATION):
-        """Switches immediately to POLL_INTERVAL_MOVING mode for duration seconds and wakes up loop."""
+    def trigger_fast_polling(self, duration: float = TRIGGER_FAST_POLL_DURATION, source: str = "button"):
+        """Switches immediately to POLL_INTERVAL_MOVING mode for duration seconds and wakes up loop.
+        
+        Args:
+            duration: How long to stay in fast polling mode.
+            source: 'button' (HA button press) or 'motion' (Scrypted motion webhook).
+        """
         self.fast_polling_until = max(self.fast_polling_until, time.time() + duration)
         self.stationary_count = 0
-        print(f"[*] Button triggered! Switched to MOVING polling mode ({MOVING_INTERVAL}s) for {duration:.0f}s.", flush=True)
+        
+        if source == "motion":
+            # Motion detected via Scrypted camera — publish to MQTT for HA automations
+            print(f"[+] Motion detected via camera! Switching to MOVING polling mode ({MOVING_INTERVAL}s) for {duration:.0f}s.", flush=True)
+            self.client.publish(MOTION_TOPIC, payload="detected", qos=1, retain=True)
+        else:
+            print(f"[*] Button triggered! Switched to MOVING polling mode ({MOVING_INTERVAL}s) for {duration:.0f}s.", flush=True)
+        
         self.wake_event.set()
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
@@ -169,6 +188,8 @@ class HomeAssistantMQTTBridge:
         client.subscribe(CALIBRATE_CLOSED_TOPIC, qos=1)
         client.subscribe(CALIBRATE_OPEN_TOPIC, qos=1)
         client.subscribe(STATUS_DISABLED_SET_TOPIC, qos=1)
+        client.subscribe(SCRYPTED_MOTION_TOPIC, qos=1)
+        print(f"[+] Subscribed to Scrypted motion topic: {SCRYPTED_MOTION_TOPIC}", flush=True)
 
         client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
         client.publish(
@@ -178,6 +199,7 @@ class HomeAssistantMQTTBridge:
             retain=True,
         )
         client.publish(POLL_INTERVAL_TOPIC, payload=f"{IDLE_INTERVAL:.1f}", qos=0, retain=True)
+        client.publish(MOTION_TOPIC, payload="clear", qos=1, retain=True)
         self.publish_discovery()
 
     def _on_message(self, client, userdata, msg):
@@ -186,6 +208,21 @@ class HomeAssistantMQTTBridge:
             topic = msg.topic
             payload = msg.payload.decode("utf-8").strip().upper()
             print(f"Received MQTT command on '{topic}': '{payload}' (current door state: {self.current_state}, {self.current_pct}%)", flush=True)
+
+            # Scrypted motion detection: payload is "true" or "false"
+            if topic == SCRYPTED_MOTION_TOPIC:
+                is_motion = payload in ["TRUE", "1", "ON", "YES"]
+                if is_motion:
+                    print("[+] Motion detected via Scrypted MQTT! Switching to fast polling...", flush=True)
+                    self.client.publish(MOTION_TOPIC, payload="detected", qos=1, retain=True)
+                    self.trigger_fast_polling(source="motion")
+                else:
+                    print("[+] Motion cleared via Scrypted MQTT.", flush=True)
+                    self.client.publish(MOTION_TOPIC, payload="clear", qos=1, retain=True)
+                    if self.enable_web and GLOBAL_STATE.motion == "motion_detected":
+                        GLOBAL_STATE.motion = "stationary"
+                        GLOBAL_STATE.broadcast_ws()
+                return
 
             if topic == SCAN_TOPIC:
                 print("[*] Scan on demand triggered via MQTT. Waking loop...", flush=True)
@@ -630,6 +667,27 @@ class HomeAssistantMQTTBridge:
         self.client.publish(
             f"{self.discovery_prefix}/sensor/garage_camera/polling_interval/config",
             json.dumps(poll_sensor_config),
+            qos=1,
+            retain=True,
+        )
+
+        # 11. Binary Sensor -> binary_sensor.garage_camera_motion
+        motion_sensor_config = {
+            "name": "Garage Camera Motion",
+            "unique_id": "garage_camera_motion_sensor",
+            "object_id": "garage_camera_motion",
+            "state_topic": MOTION_TOPIC,
+            "payload_on": "detected",
+            "payload_off": "clear",
+            "device_class": "motion",
+            "availability_topic": AVAILABILITY_TOPIC,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device_info,
+        }
+        self.client.publish(
+            f"{self.discovery_prefix}/binary_sensor/garage_camera/motion/config",
+            json.dumps(motion_sensor_config),
             qos=1,
             retain=True,
         )

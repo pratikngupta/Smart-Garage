@@ -148,7 +148,11 @@ The bridge script [ha_mqtt.py](file:///Users/pratik/Developer/garage-camera/ha_m
    - Position: `0%` (closed) to `100%` (fully open) with a slider!
 2. **`sensor.garage_door_confidence`**:
    - Detection confidence percentage (`%`).
-3. **`camera.garage_door_status_camera`**:
+3. **`binary_sensor.garage_camera_motion`**:
+   - Device class: `motion`
+   - State: `detected` or `clear`
+   - Published when Scrypted detects motion via its MQTT Plugin.
+4. **`camera.garage_door_status_camera`**:
    - Live annotated camera frame showing the height ruler, door position line, and progress bar directly on your HA dashboard!
 
 ---
@@ -204,6 +208,60 @@ In your Home Assistant dashboard:
 
 ---
 
+## Motion Detection (Scrypted MQTT Plugin)
+
+When the Scrypted MQTT Plugin is configured, motion events from the camera automatically trigger fast vision polling — the system immediately switches to high-frequency camera scanning to capture whether the garage door actually opened or closed in response.
+
+### How It Works
+
+```
+Scrypted MQTT Plugin ──publishes──▶ Mosquitto broker
+                                   scrypted/device/34/property/motionDetected
+                                              │
+                                  ha_mqtt.py subscribes here
+                                              │
+                              triggers fast polling (0.8s intervals)
+                                              │
+                          vision detects ArUco marker → updates door state
+```
+
+### Prerequisites
+
+1. **Enable the MQTT Plugin** in Scrypted Console → Plugins → MQTT:
+   - Broker: `mosquitto` (or the IP of your Mosquitto instance)
+   - Port: `1883`
+   - No username/password required if using the bundled Mosquitto
+
+2. **Verify the device ID**: Find your camera's device ID in the Scrypted Devices list (default is `34`).
+
+3. **Add the environment variable** to your `.env`:
+   ```bash
+   SCRYPTED_MOTION_DEVICE_ID=34
+   ```
+
+### What Happens on Motion
+
+1. Scrypted detects motion → publishes `true` to `scrypted/device/{id}/property/motionDetected`
+2. Our app subscribes to that topic, receives `true`
+3. Publishes `"detected"` to `garage_camera/motion/detected` (available as `binary_sensor.garage_camera_motion` in HA)
+4. Engages fast polling for `TRIGGER_FAST_POLL_DURATION` (default `30s`)
+5. Vision tracker polls camera at `POLL_INTERVAL_MOVING` (default `0.8s`) intervals
+6. Detects ArUco marker position → determines if door opened/closed
+7. Updates `cover.garage_door` state in Home Assistant
+
+### Testing the Connection
+
+Verify Scrypted is publishing to the broker:
+
+```bash
+# Start a one-off listener on the Mosquitto container
+docker exec -it garage_mosquitto mosquitto_sub -t "scrypted/#" -v
+```
+
+Then trigger motion in Scrypted and confirm you see messages on `scrypted/device/{id}/property/motionDetected`.
+
+---
+
 ## Modern Live Web Dashboard (`http://<ip>:8080`)
 
 A built-in glassmorphic web dashboard is served directly on port `8080` (or configured via `WEB_PORT`):
@@ -224,8 +282,7 @@ A built-in glassmorphic web dashboard is served directly on port `8080` (or conf
 - `GET /api/status`: JSON telemetry (`status`, `open_percent`, `confidence`, `inference_ms`, `motion`, `events`)
 - `GET /api/snapshot`: Latest annotated camera frame JPEG
 - `POST /api/scan`: Force an immediate camera capture and vision inference
-- `POST /api/trigger`: Trigger garage door operation
-
+- `POST /api/trigger`: Trigger garage door operation (also engages fast polling)
 ### Running Standalone Dashboard:
 ```bash
 ./.venv/bin/python web_dashboard.py --port 8080
