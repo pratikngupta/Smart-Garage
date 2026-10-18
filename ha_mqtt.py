@@ -202,7 +202,7 @@ class HomeAssistantMQTTBridge:
         # Subscribe to Scrypted motion topics for all configured camera devices
         for _topic in SCRYPTED_MOTION_TOPICS:
             client.subscribe(_topic, qos=1)
-            _did = _topic.split("/")[2]  # Extract device ID from topic
+            _did = _topic.split("/")[1]  # Extract device ID from topic (e.g. "/34/motionDetected")
             print(f"[+] Subscribed to Scrypted motion topic: {_topic} (device {_did})", flush=True)
 
         client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
@@ -225,9 +225,9 @@ class HomeAssistantMQTTBridge:
 
             # Scrypted motion detection: payload is "true" or "false"
             if topic in SCRYPTED_MOTION_TOPICS:
-                # Extract device ID from the topic
+                # Extract device ID from the topic (e.g. "/34/motionDetected" -> parts ['', '34', 'motionDetected'])
                 _topic_parts = topic.split("/")
-                device_id = int(_topic_parts[2]) if len(_topic_parts) > 2 else None
+                device_id = int(_topic_parts[1]) if len(_topic_parts) > 1 else None
                 is_motion = payload in ["TRUE", "1", "ON", "YES"]
 
                 if device_id is not None:
