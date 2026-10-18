@@ -8,6 +8,11 @@ export function StatusRail({ data, connected, isTogglingStatus, onToggleStatusDi
   const clock = now.toLocaleTimeString([], { hour12: false });
   const muted = st.key === 'muted';
 
+  // Count active Scrypted motion cameras
+  const activeCameras = data.scrypted_motion_devices
+    ? Object.values(data.scrypted_motion_devices).filter(Boolean).length
+    : 0;
+
   return (
     <header className="status-rail">
       <div className="rail-brand">
@@ -28,7 +33,9 @@ export function StatusRail({ data, connected, isTogglingStatus, onToggleStatusDi
         </span>
         <span className="lamp-group">
           <span className={`lamp ${data.motion === 'motion_detected' ? 'lamp-red breathing' : ''}`} aria-hidden="true" />
-          {data.motion === 'motion_detected' ? 'Motion detected' : 'No motion'}
+          {data.motion === 'motion_detected'
+            ? `Motion${activeCameras > 0 ? ` (${activeCameras} cam)` : ''}`
+            : 'No motion'}
         </span>
         <span className="rail-clock" title="Local time">
           {clock}

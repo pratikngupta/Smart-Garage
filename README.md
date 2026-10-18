@@ -148,10 +148,13 @@ The bridge script [ha_mqtt.py](file:///Users/pratik/Developer/garage-camera/ha_m
    - Position: `0%` (closed) to `100%` (fully open) with a slider!
 2. **`sensor.garage_door_confidence`**:
    - Detection confidence percentage (`%`).
-3. **`binary_sensor.garage_camera_motion`**:
+3. **`binary_sensor.garage_camera_motion`** (aggregate):
    - Device class: `motion`
    - State: `detected` or `clear`
-   - Published when Scrypted detects motion via its MQTT Plugin.
+   - Published when **any** configured Scrypted camera detects motion.
+4. **`binary_sensor.garage_camera_motion_{deviceId}`** (per-camera):
+   - One binary sensor per Scrypted camera device ID (e.g., `binary_sensor.garage_camera_motion_34`, `binary_sensor.garage_camera_motion_41`).
+   - Allows Home Assistant automations to trigger based on specific cameras.
 4. **`camera.garage_door_status_camera`**:
    - Live annotated camera frame showing the height ruler, door position line, and progress bar directly on your HA dashboard!
 
@@ -208,41 +211,45 @@ In your Home Assistant dashboard:
 
 ---
 
-## Motion Detection (Scrypted MQTT Plugin)
+## Motion Detection (Scrypted MQTT Plugin — Multi-Camera)
 
-When the Scrypted MQTT Plugin is configured, motion events from the camera automatically trigger fast vision polling — the system immediately switches to high-frequency camera scanning to capture whether the garage door actually opened or closed in response.
+When the Scrypted MQTT Plugin is configured, motion events from **any configured camera** automatically trigger fast vision polling — the system immediately switches to high-frequency camera scanning to capture whether the garage door actually opened or closed in response.
 
 ### How It Works
 
 ```
-Scrypted MQTT Plugin ──publishes──▶ Mosquitto broker
-                                   scrypted/device/34/property/motionDetected
-                                              │
-                                  ha_mqtt.py subscribes here
-                                              │
+Scrypted Cameras ──publishes──▶ Mosquitto broker
+  (device 34, 41, 42)         scrypted/device/{34,41,42}/property/motionDetected
+                                       │
+                            ha_mqtt.py subscribes to ALL configured devices
+                                       │
                               triggers fast polling (0.8s intervals)
-                                              │
-                          vision detects ArUco marker → updates door state
+                                       │
+                           vision detects ArUco marker → updates door state
 ```
 
-### Prerequisites
+### Configuration
 
 1. **Enable the MQTT Plugin** in Scrypted Console → Plugins → MQTT:
    - Broker: `mosquitto` (or the IP of your Mosquitto instance)
    - Port: `1883`
    - No username/password required if using the bundled Mosquitto
 
-2. **Verify the device ID**: Find your camera's device ID in the Scrypted Devices list (default is `34`).
-
-3. **Add the environment variable** to your `.env`:
+2. **Configure device IDs**: Set `SCRYPTED_MOTION_DEVICE_IDS` in `.env` (comma-separated):
    ```bash
-   SCRYPTED_MOTION_DEVICE_ID=34
+   SCRYPTED_MOTION_DEVICE_IDS=34,41,42
+   ```
+   Find your camera device IDs in the Scrypted Devices list. Each camera publishes to `scrypted/device/{id}/property/motionDetected`.
+
+3. **Add the environment variable** to your `.env` (comma-separated device IDs):
+   ```bash
+   SCRYPTED_MOTION_DEVICE_IDS=34,41,42
    ```
 
 ### What Happens on Motion
 
-1. Scrypted detects motion → publishes `true` to `scrypted/device/{id}/property/motionDetected`
-2. Our app subscribes to that topic, receives `true`
+1. Scrypted camera(s) detect motion → publish `true` to `scrypted/device/{id}/property/motionDetected` for each active device
+2. Our app subscribes to ALL configured device topics, receives `true`
 3. Publishes `"detected"` to `garage_camera/motion/detected` (available as `binary_sensor.garage_camera_motion` in HA)
 4. Engages fast polling for `TRIGGER_FAST_POLL_DURATION` (default `30s`)
 5. Vision tracker polls camera at `POLL_INTERVAL_MOVING` (default `0.8s`) intervals

@@ -96,8 +96,16 @@ export function ElevationPanel({
           </div>
 
           <div className={`command-line ${command && !command.ok ? 'error' : ''}`} role="status">
-            {command ? command.text : ' '}
+            {command ? command.text : ' '}
           </div>
+
+          {/* Scrypted motion source indicator */}
+          {data.last_motion_device && data.motion === 'motion_detected' && (
+            <div className="panel-meta">
+              <span style={{ color: 'var(--safety)' }}>◉</span>{' '}
+              Motion from camera {data.last_motion_device}
+            </div>
+          )}
         </div>
 
         <div className={`door-stage${st.key === 'muted' ? ' muted' : ''}${doorActive ? ' operating' : ''}`}>

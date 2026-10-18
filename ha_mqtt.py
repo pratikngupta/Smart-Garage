@@ -84,9 +84,14 @@ MOTION_TOPIC = f"{BASE_TOPIC}/motion/detected"
 # Scrypted MQTT plugin topic for motion detection
 # Scrypted's MQTT plugin publishes device property changes to:
 #   scrypted/device/{deviceId}/property/{propertyName}
-SCRYPTED_MOTION_DEVICE_ID = os.environ.get("SCRYPTED_MOTION_DEVICE_ID", "34")
-SCRYPTED_MOTION_TOPIC = f"scrypted/device/{SCRYPTED_MOTION_DEVICE_ID}/property/motionDetected"
-
+# Supports multiple camera device IDs for multi-camera setups.
+_RAW_DEVICE_IDS = os.environ.get("SCRYPTED_MOTION_DEVICE_IDS", "34")
+SCRYPTED_MOTION_DEVICE_IDS = [
+    int(x.strip()) for x in _RAW_DEVICE_IDS.split(",") if x.strip()
+]
+SCRYPTED_MOTION_TOPICS = [
+    f"scrypted/device/{did}/property/motionDetected" for did in SCRYPTED_MOTION_DEVICE_IDS
+]
 # Polling intervals
 IDLE_INTERVAL = float(os.environ.get("POLL_INTERVAL_IDLE", "3.0"))  # Seconds when stationary
 MOVING_INTERVAL = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))  # Seconds when moving
@@ -159,6 +164,11 @@ class HomeAssistantMQTTBridge:
         self.commanded_state: Optional[str] = None
         self.commanded_until = 0.0
 
+        # Per-device motion tracking from Scrypted cameras
+        self._motion_devices: Dict[int, bool] = {did: False for did in SCRYPTED_MOTION_DEVICE_IDS}
+        self._last_motion_device: Optional[int] = None
+        self._last_motion_time = 0.0
+
     def trigger_fast_polling(self, duration: float = TRIGGER_FAST_POLL_DURATION, source: str = "button"):
         """Switches immediately to POLL_INTERVAL_MOVING mode for duration seconds and wakes up loop.
         
@@ -188,8 +198,12 @@ class HomeAssistantMQTTBridge:
         client.subscribe(CALIBRATE_CLOSED_TOPIC, qos=1)
         client.subscribe(CALIBRATE_OPEN_TOPIC, qos=1)
         client.subscribe(STATUS_DISABLED_SET_TOPIC, qos=1)
-        client.subscribe(SCRYPTED_MOTION_TOPIC, qos=1)
-        print(f"[+] Subscribed to Scrypted motion topic: {SCRYPTED_MOTION_TOPIC}", flush=True)
+
+        # Subscribe to Scrypted motion topics for all configured camera devices
+        for _topic in SCRYPTED_MOTION_TOPICS:
+            client.subscribe(_topic, qos=1)
+            _did = _topic.split("/")[2]  # Extract device ID from topic
+            print(f"[+] Subscribed to Scrypted motion topic: {_topic} (device {_did})", flush=True)
 
         client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
         client.publish(
@@ -210,18 +224,50 @@ class HomeAssistantMQTTBridge:
             print(f"Received MQTT command on '{topic}': '{payload}' (current door state: {self.current_state}, {self.current_pct}%)", flush=True)
 
             # Scrypted motion detection: payload is "true" or "false"
-            if topic == SCRYPTED_MOTION_TOPIC:
+            if topic in SCRYPTED_MOTION_TOPICS:
+                # Extract device ID from the topic
+                _topic_parts = topic.split("/")
+                device_id = int(_topic_parts[2]) if len(_topic_parts) > 2 else None
                 is_motion = payload in ["TRUE", "1", "ON", "YES"]
+
+                if device_id is not None:
+                    self._motion_devices[device_id] = is_motion
+                    self._last_motion_time = time.time()
+
+                # Count how many devices report motion
+                active_count = sum(1 for v in self._motion_devices.values() if v)
+                any_motion = active_count > 0
+
                 if is_motion:
-                    print("[+] Motion detected via Scrypted MQTT! Switching to fast polling...", flush=True)
+                    if device_id is not None:
+                        self._last_motion_device = device_id
+                    print(f"[+] Motion detected via Scrypted device {device_id or '?'} ({active_count} active camera(s)). Switching to fast polling...", flush=True)
                     self.client.publish(MOTION_TOPIC, payload="detected", qos=1, retain=True)
+                    # Publish per-device state
+                    if device_id is not None:
+                        self.client.publish(
+                            f"{BASE_TOPIC}/motion/device/{device_id}",
+                            payload="detected",
+                            qos=1,
+                            retain=True,
+                        )
                     self.trigger_fast_polling(source="motion")
                 else:
-                    print("[+] Motion cleared via Scrypted MQTT.", flush=True)
+                    print(f"[+] Motion cleared via Scrypted device {device_id or '?'} ({active_count} active camera(s)).", flush=True)
                     self.client.publish(MOTION_TOPIC, payload="clear", qos=1, retain=True)
-                    if self.enable_web and GLOBAL_STATE.motion == "motion_detected":
-                        GLOBAL_STATE.motion = "stationary"
-                        GLOBAL_STATE.broadcast_ws()
+                    # Publish per-device state
+                    if device_id is not None:
+                        self.client.publish(
+                            f"{BASE_TOPIC}/motion/device/{device_id}",
+                            payload="clear",
+                            qos=1,
+                            retain=True,
+                        )
+                    # Only clear motion if NO cameras report it
+                    if not any_motion:
+                        if self.enable_web and GLOBAL_STATE.motion == "motion_detected":
+                            GLOBAL_STATE.motion = "stationary"
+                            GLOBAL_STATE.broadcast_ws()
                 return
 
             if topic == SCAN_TOPIC:
@@ -692,6 +738,29 @@ class HomeAssistantMQTTBridge:
             retain=True,
         )
 
+        # 12+. Per-Scrypted-device Binary Sensor -> binary_sensor.garage_camera_motion_{deviceId}
+        for _did in SCRYPTED_MOTION_DEVICE_IDS:
+            motion_device_config = {
+                "name": f"Garage Camera Motion (Camera {_did})",
+                "unique_id": f"garage_camera_motion_device_{_did}",
+                "object_id": f"garage_camera_motion_device_{_did}",
+                "state_topic": f"{BASE_TOPIC}/motion/device/{_did}",
+                "payload_on": "detected",
+                "payload_off": "clear",
+                "device_class": "motion",
+                "availability_topic": AVAILABILITY_TOPIC,
+                "payload_available": "online",
+                "payload_not_available": "offline",
+                "device": device_info,
+            }
+            self.client.publish(
+                f"{self.discovery_prefix}/binary_sensor/garage_camera/motion_{_did}/config",
+                json.dumps(motion_device_config),
+                qos=1,
+                retain=True,
+            )
+            print(f"[+] Published HA binary sensor for Scrypted camera {_did}: binary_sensor.garage_camera_motion_{_did}", flush=True)
+
         print("Home Assistant MQTT discovery published.", flush=True)
 
     def run(self):
@@ -866,6 +935,10 @@ class HomeAssistantMQTTBridge:
                     "polling_mode": "moving" if is_fast_mode else "idle",
                     "poll_interval_idle": IDLE_INTERVAL,
                     "poll_interval_moving": MOVING_INTERVAL,
+                    # Per-Scrypted-camera motion tracking
+                    "scrypted_motion_devices": self._motion_devices,
+                    "last_motion_device": self._last_motion_device,
+                    "motion_active_cameras": sum(1 for v in self._motion_devices.values() if v),
                 }
                 self.client.publish(ATTRIBUTES_TOPIC, json.dumps(attrs), qos=0, retain=True)
 

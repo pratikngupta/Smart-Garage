@@ -60,13 +60,16 @@ flowchart TD
   - `POLL_INTERVAL_IDLE` (default: `3.0s`): Used when door is stationary.
   - `POLL_INTERVAL_MOVING` (default: `0.8s`): Engaged during active door movement or for `TRIGGER_FAST_POLL_DURATION` (`30.0s`) after an actuator button press or motion detection event.
   - Uses an interruptible `threading.Event` (`wake_event`) to immediately wake from sleep when an external command is received.
-- **Motion Detection via Scrypted MQTT Plugin**:
-  - Subscribes to `scrypted/device/{SCRYPTED_MOTION_DEVICE_ID}/property/motionDetected`
-  - When Scrypted publishes `true` (motion detected), the bridge:
+- **Motion Detection via Scrypted MQTT Plugin (Multi-Camera)**:
+  - Subscribes to `scrypted/device/{id}/property/motionDetected` for **all** device IDs listed in `SCRYPTED_MOTION_DEVICE_IDS` (comma-separated)
+  - When any Scrypted camera publishes `true` (motion detected), the bridge:
     1. Publishes `"detected"` to `garage_camera/motion/detected`
-    2. Calls `trigger_fast_polling(source="motion")` to engage high-frequency vision polling
-    3. Vision tracker captures camera frames at `POLL_INTERVAL_MOVING` intervals to determine if the door actually moved
-  - When Scrypted publishes `false` (motion cleared), publishes `"clear"` to the motion topic
+    2. Publishes `"detected"` to `garage_camera/motion/device/{id}` (per-camera topic)
+    3. Calls `trigger_fast_polling(source="motion")` to engage high-frequency vision polling
+    4. Vision tracker captures camera frames at `POLL_INTERVAL_MOVING` intervals to determine if the door actually moved
+  - When Scrypted publishes `false` (motion cleared) for a device, publishes `"clear"` to that device's topic
+  - Motion is only cleared globally when **no** configured cameras report it
+  - Auto-publishes individual `binary_sensor` entities to Home Assistant: `binary_sensor.garage_camera_motion_{deviceId}`
 - **Resilience**: Features automatic MQTT reconnection with exponential retry backoff, and sets MQTT Last Will and Testament (LWT) for availability monitoring.
 
 ### `web_dashboard.py` (FastAPI Server & Telemetry Engine)
@@ -113,10 +116,10 @@ flowchart TD
 ### `frontend/` (Vite + React SPA)
 - **Role**: Modern, dark glassmorphism dashboard served from `frontend/dist`.
 - **Components**:
-  - `Header.jsx`: System status, operational indicator, live polling frequency badge, tag download, and action buttons.
-  - `MetricsGrid.jsx`: 5-column responsive telemetry grid (Elevation %, Polling Frequency, Confidence %, Inference Latency, Corridor Y).
-  - `DoorVisualizer.jsx`: Cross-section architectural elevation schematic with animated slat assembly and car silhouette.
-  - `CameraFeed.jsx`: Double-buffered zero-flicker live HUD camera feed with telemetry footer.
+  - `StatusRail.jsx`: System status bar with pilot lamps, camera online status, motion detection (with camera count), and action buttons.
+  - `ElevationPanel.jsx`: Door percentage display, status headline, controls, door elevation schematic, and Scrypted motion source indicator.
+  - `TelemetryRail.jsx`: 5-column responsive telemetry grid (Polling Frequency, Confidence %, Inference Latency, Corridor Y, Frame).
+  - `CameraFeed.jsx`: Double-buffered zero-flicker live HUD camera feed with telemetry footer, scan-line animation, and corner crosshair marks.
   - `ActivityLog.jsx`: Chronological event audit log.
 
 ---
@@ -142,7 +145,8 @@ flowchart TD
 | `garage_camera/calibrate/result` | Bridge → Broker | JSON status report of calibration execution |
 | `garage_camera/status_disabled/set` | Broker → Bridge | Sets disabled override (`ON` / `OFF`) |
 | `garage_camera/status_disabled/state` | Broker → Bridge | Retained state of disabled override (`ON` / `OFF`) |
-| `scrypted/device/{id}/property/motionDetected` | Scrypted → Broker | Motion state (`true` / `false`) — subscribed by bridge |
+| `scrypted/device/{id}/property/motionDetected` | Scrypted → Broker | Motion state (`true` / `false`) — subscribed by bridge for all configured device IDs |
+| `garage_camera/motion/device/{id}` | Bridge → Broker | Per-camera motion state (`detected` / `clear`) — one topic per Scrypted device |
 
 ---
 
@@ -169,7 +173,7 @@ flowchart TD
 | `MQTT_PASSWORD` | `""` | MQTT password |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | Home Assistant MQTT discovery prefix |
 | `SCRYPTED_WEBHOOK_URL` | *(internal)* | Scrypted camera snapshot webhook endpoint |
-| `SCRYPTED_MOTION_DEVICE_ID` | `34` | Scrypted camera device ID for motion detection (find in Scrypted Devices list) |
+| `SCRYPTED_MOTION_DEVICE_IDS` | `34` | Comma-separated Scrypted camera device IDs for motion detection (find in Scrypted Devices list, e.g. `34,41,42`) |
 | `POLL_INTERVAL_IDLE` | `3.0` | Polling frequency (seconds) when stationary |
 | `POLL_INTERVAL_MOVING` | `0.8` | Polling frequency (seconds) during active movement |
 | `TRIGGER_FAST_POLL_DURATION` | `30.0` | Duration (seconds) of fast polling after actuator trigger or motion detection |

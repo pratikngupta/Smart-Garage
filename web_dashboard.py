@@ -90,6 +90,13 @@ class DashboardState:
         self.latest_frame_jpeg: Optional[bytes] = None
         self.frame_id = 0
         self.lowlight = False
+        # Per-Scrypted-camera motion tracking
+        import os
+        _raw_ids = os.environ.get("SCRYPTED_MOTION_DEVICE_IDS", "34")
+        self._scrypted_motion_devices: Dict[int, bool] = {
+            int(x.strip()): False for x in _raw_ids.split(",") if x.strip()
+        }
+        self._last_motion_device: Optional[int] = None
         self.events: List[Dict[str, Any]] = [
             {
                 "time": datetime.now().strftime("%H:%M:%S"),
@@ -145,8 +152,9 @@ class DashboardState:
             self.current_poll_interval = self.poll_interval_moving
             self.polling_mode = "moving"
             event_type = "motion" if source == "motion" else "trigger"
+            device_info = f" from camera {self._last_motion_device}" if source == "motion" and self._last_motion_device else ""
             event_msg = (
-                f"Motion detected via camera - Switched to FAST polling ({duration:.0f}s)"
+                f"Motion detected via camera{device_info} - Switched to FAST polling ({duration:.0f}s)"
                 if source == "motion"
                 else f"Door button triggered - Switched to FAST polling ({duration:.0f}s)"
             )
@@ -208,6 +216,8 @@ class DashboardState:
         jpeg_bytes: Optional[bytes] = None,
         poll_interval: Optional[float] = None,
         polling_mode: Optional[str] = None,
+        scrypted_motion_devices: Optional[Dict[int, bool]] = None,
+        last_motion_device: Optional[int] = None,
     ):
         with self.lock:
             prev_status = self.status
@@ -259,6 +269,12 @@ class DashboardState:
             self.last_updated = datetime.now().isoformat()
             self.frame_id += 1
             self.lowlight = bool(detection.get("lowlight", False))
+
+            # Update Scrypted motion device tracking
+            if scrypted_motion_devices:
+                self._scrypted_motion_devices = scrypted_motion_devices
+            if last_motion_device is not None:
+                self._last_motion_device = last_motion_device
 
             if jpeg_bytes:
                 self.latest_frame_jpeg = jpeg_bytes
@@ -316,6 +332,9 @@ class DashboardState:
                 "events": self.events[:20],
                 "ha_configured": self.ha_configured,
                 "lowlight": self.lowlight,
+                # Per-Scrypted-camera motion tracking
+                "scrypted_motion_devices": getattr(self, "_scrypted_motion_devices", {}),
+                "last_motion_device": getattr(self, "_last_motion_device", None),
             }
 
     def get_latest_jpeg(self) -> Optional[bytes]:
