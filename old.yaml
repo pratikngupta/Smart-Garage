@@ -1,0 +1,50 @@
+services:
+  # Local Eclipse Mosquitto MQTT Broker
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: garage_mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/config:/mosquitto/config
+      - ./mosquitto/data:/mosquitto/data
+      - ./mosquitto/log:/mosquitto/log
+
+  # Garage Camera Tracker & Home Assistant Bridge
+  garage-camera-ha:
+    build: .
+    container_name: garage_camera_ha
+    restart: unless-stopped
+    ports:
+      - "9090:8080"
+    tty: true
+    depends_on:
+      - mosquitto
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PYTHONUNBUFFERED=1
+      - WEB_PORT=${WEB_PORT:-8080}
+      # Connects directly to the internal mosquitto container by default
+      - MQTT_BROKER=${MQTT_BROKER:-mosquitto}
+      - MQTT_PORT=${MQTT_PORT:-1883}
+      - MQTT_USER=${MQTT_USER:-}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-}
+      - SCRYPTED_WEBHOOK_URL=${SCRYPTED_WEBHOOK_URL:-http://YOUR_SERVER_IP:11080/endpoint/@scrypted/webhook/public/34/YOUR_WEBHOOK_TOKEN}
+      - POLL_INTERVAL_IDLE=${POLL_INTERVAL_IDLE:-3.0}
+      - POLL_INTERVAL_MOVING=${POLL_INTERVAL_MOVING:-0.8}
+      # Optional Home Assistant trigger configuration
+      - HA_URL=${HA_URL:-}
+      - HA_TOKEN=${HA_TOKEN:-}
+      - HA_TRIGGER_BUTTON=${HA_TRIGGER_BUTTON:-button.garage_smart_garage_garage_door_trigger}
+    volumes:
+      - ./snapshots:/app/snapshots
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.garage.rule=Host(`garage.webninja.me`)"
+      - "traefik.http.routers.garage.entrypoints=https"
+      - "traefik.http.routers.garage.tls=true"
+      - "traefik.http.routers.garage.service=smart-garage-cv@file"
+      - "traefik.http.services.smart-garage-cv.loadBalancer.server.port=8090"
