@@ -7,11 +7,10 @@ services:
       - ./mosquitto/config:/mosquitto/config
     environment:
       - MQTT_USER=${MQTT_USER:-mosquitto}
-      - MQTT_PASSWORD=${MQTT_PASSWORD:-${MQTT_PASS:-mosquitto}}
+      - MQTT_PASS=${MQTT_PASSWORD:-${MQTT_PASS:-mosquitto}}
     entrypoint: >
       sh -c "touch /mosquitto/config/pwfile &&
-             chmod 0644 /mosquitto/config/pwfile &&
-             mosquitto_passwd -b -c /mosquitto/config/pwfile \"$$MQTT_USER\" \"$$MQTT_PASSWORD\""
+             mosquitto_passwd -b /mosquitto/config/pwfile \"$$MQTT_USER\" \"$$MQTT_PASS\""
              
   # Local Eclipse Mosquitto MQTT Broker
   mosquitto:
