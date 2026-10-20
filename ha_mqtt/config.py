@@ -4,6 +4,7 @@ import os
 # MQTT & Web Configuration Defaults
 DEFAULT_MQTT_BROKER = os.environ.get("MQTT_BROKER", "localhost")
 DEFAULT_MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+DEFAULT_MQTT_CLIENT_ID = os.environ.get("MQTT_CLIENT_ID", "garage")
 DEFAULT_MQTT_USER = os.environ.get("MQTT_USER", "")
 DEFAULT_MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
 DEFAULT_DISCOVERY_PREFIX = os.environ.get("MQTT_DISCOVERY_PREFIX", "homeassistant")

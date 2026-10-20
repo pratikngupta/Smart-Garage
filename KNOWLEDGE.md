@@ -169,6 +169,7 @@ Vite + React SPA. Dark glassmorphism theme. Served from `frontend/dist`.
 |---|---|---|
 | `MQTT_BROKER` | `localhost` | Broker hostname |
 | `MQTT_PORT` | `1883` | Broker port |
+| `MQTT_CLIENT_ID` | `garage` | Client ID sent to MQTT broker |
 | `MQTT_USER` | `""` | Username |
 | `MQTT_PASSWORD` | `""` | Password |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | HA discovery prefix |

@@ -2,6 +2,7 @@
 from .bridge import HomeAssistantMQTTBridge
 from .config import (
     DEFAULT_MQTT_BROKER,
+    DEFAULT_MQTT_CLIENT_ID,
     DEFAULT_MQTT_PASSWORD,
     DEFAULT_MQTT_PORT,
     DEFAULT_MQTT_USER,
@@ -15,6 +16,7 @@ __all__ = [
     "HomeAssistantMQTTBridge",
     "MotionTracker",
     "DEFAULT_MQTT_BROKER",
+    "DEFAULT_MQTT_CLIENT_ID",
     "DEFAULT_MQTT_PASSWORD",
     "DEFAULT_MQTT_PORT",
     "DEFAULT_MQTT_USER",

@@ -171,6 +171,7 @@ The MQTT bridge publishes Auto-Discovery topics, so HA creates these automatical
 | `SCRYPTED_WEBHOOK_URL` | *(your webhook)* | Camera snapshot endpoint |
 | `MQTT_BROKER` | `mosquitto` | Broker hostname |
 | `MQTT_PORT` | `1883` | Broker port |
+| `MQTT_CLIENT_ID` | `garage` | Client ID sent to MQTT broker |
 | `MQTT_USER` | `mosquitto` | Username |
 | `MQTT_PASSWORD` | `mosquitto` | Password |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | HA discovery prefix |

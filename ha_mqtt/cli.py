@@ -16,6 +16,7 @@ from .config import (  # noqa: E402
     DEFAULT_HA_TOKEN,
     DEFAULT_HA_URL,
     DEFAULT_MQTT_BROKER,
+    DEFAULT_MQTT_CLIENT_ID,
     DEFAULT_MQTT_PASSWORD,
     DEFAULT_MQTT_PORT,
     DEFAULT_MQTT_USER,
@@ -38,6 +39,11 @@ def main():
         type=int,
         default=DEFAULT_MQTT_PORT,
         help=f"MQTT broker port (default: {DEFAULT_MQTT_PORT})",
+    )
+    parser.add_argument(
+        "--client-id",
+        default=DEFAULT_MQTT_CLIENT_ID,
+        help=f"MQTT client ID (default: {DEFAULT_MQTT_CLIENT_ID})",
     )
     parser.add_argument(
         "--user",
@@ -97,6 +103,7 @@ def main():
     print("   GARAGE CAMERA VISION TRACKER - HOME ASSISTANT BRIDGE", flush=True)
     print("=" * 60, flush=True)
     print(f"  MQTT Broker        : {args.broker}:{args.port}", flush=True)
+    print(f"  MQTT Client ID     : {args.client_id}", flush=True)
     print(f"  Camera Webhook     : {args.url}", flush=True)
     print(f"  Discovery Prefix   : {args.discovery_prefix}", flush=True)
     print(f"  Publish Camera Feed: {not args.no_camera}", flush=True)
@@ -109,6 +116,7 @@ def main():
     bridge = HomeAssistantMQTTBridge(
         broker=args.broker,
         port=args.port,
+        client_id=args.client_id,
         username=args.user,
         password=args.password,
         webhook_url=args.url,

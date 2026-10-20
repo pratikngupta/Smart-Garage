@@ -27,6 +27,7 @@ from .config import (
     DEFAULT_HA_TOKEN,
     DEFAULT_HA_URL,
     DEFAULT_MQTT_BROKER,
+    DEFAULT_MQTT_CLIENT_ID,
     DEFAULT_MQTT_PASSWORD,
     DEFAULT_MQTT_PORT,
     DEFAULT_MQTT_USER,
@@ -57,6 +58,7 @@ class HomeAssistantMQTTBridge:
         self,
         broker: str = DEFAULT_MQTT_BROKER,
         port: int = DEFAULT_MQTT_PORT,
+        client_id: str = DEFAULT_MQTT_CLIENT_ID,
         username: str = DEFAULT_MQTT_USER,
         password: str = DEFAULT_MQTT_PASSWORD,
         webhook_url: str = DEFAULT_WEBHOOK_URL,
@@ -70,6 +72,7 @@ class HomeAssistantMQTTBridge:
     ):
         self.broker = broker
         self.port = port
+        self.client_id = client_id
         self.username = username
         self.password = password
         self.webhook_url = webhook_url
@@ -100,7 +103,7 @@ class HomeAssistantMQTTBridge:
 
         self.client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id="garage_vision_tracker",
+            client_id=self.client_id,
         )
         if self.username:
             self.client.username_pw_set(self.username, self.password)
@@ -341,7 +344,10 @@ class HomeAssistantMQTTBridge:
             print(f"Failed to call HA button press API: {err}", file=sys.stderr)
 
     def connect(self, max_retries: int = 30, retry_delay: float = 2.0):
-        print(f"Connecting to MQTT broker at {self.broker}:{self.port}...", flush=True)
+        print(
+            f"Connecting to MQTT broker at {self.broker}:{self.port} as '{self.client_id}' (user: {self.username or 'anonymous'})...",
+            flush=True,
+        )
         for attempt in range(1, max_retries + 1):
             try:
                 self.client.connect(self.broker, self.port, keepalive=60)
