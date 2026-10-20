@@ -13,4 +13,6 @@ snapshots/*.png
 # Mosquitto runtime files
 mosquitto/data/
 mosquitto/log/
+mosquitto/config/pwfile
+mosquitto/config/password.txt
 
