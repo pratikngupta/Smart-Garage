@@ -1,4 +1,18 @@
 services:
+  # Initialization step to auto-generate the password file from env variables
+  mosquitto-init:
+    image: eclipse-mosquitto:2
+    container_name: garage_mosquitto_init
+    volumes:
+      - ./mosquitto/config:/mosquitto/config
+    environment:
+      - MQTT_USER=${MQTT_USER:-mosquitto}
+      - MQTT_PASSWORD=${MQTT_PASSWORD:-${MQTT_PASS:-mosquitto}}
+    entrypoint: >
+      sh -c "touch /mosquitto/config/pwfile &&
+             chmod 0644 /mosquitto/config/pwfile &&
+             mosquitto_passwd -b -c /mosquitto/config/pwfile \"$$MQTT_USER\" \"$$MQTT_PASSWORD\""
+             
   # Local Eclipse Mosquitto MQTT Broker
   mosquitto:
     image: eclipse-mosquitto:2
@@ -10,6 +24,9 @@ services:
       - ./mosquitto/config:/mosquitto/config
       - ./mosquitto/data:/mosquitto/data
       - ./mosquitto/log:/mosquitto/log
+    depends_on:
+      mosquitto-init:
+        condition: service_completed_successfully
 
   # Garage Camera Tracker & Home Assistant Bridge
   garage-camera-ha:
