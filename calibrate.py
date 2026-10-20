@@ -22,9 +22,9 @@ import cv2
 import numpy as np
 
 from detector import (
-    _ARUCO_DETECTOR,
     ARUCO_TARGET_ID,
     detect_garage_status,
+    find_aruco_marker,
     load_calibration,
     save_calibration,
 )
@@ -61,29 +61,7 @@ def capture_frame(
 
 def locate_marker(img: np.ndarray, target_id: int = ARUCO_TARGET_ID) -> Optional[Dict[str, Any]]:
     """Finds ArUco marker in the entire frame and computes center & bounding box."""
-    if _ARUCO_DETECTOR is None:
-        return None
-
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
-    corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
-
-    if ids is not None and len(ids) > 0:
-        for idx, mid in enumerate(ids.flatten()):
-            if mid == target_id or target_id < 0:
-                c = corners[idx][0]
-                cx = float(np.mean(c[:, 0]))
-                cy = float(np.mean(c[:, 1]))
-                w = float(np.max(c[:, 0]) - np.min(c[:, 0]))
-                h = float(np.max(c[:, 1]) - np.min(c[:, 1]))
-                return {
-                    "id": int(mid),
-                    "center_x": int(round(cx)),
-                    "center_y": int(round(cy)),
-                    "width": int(round(w)),
-                    "height": int(round(h)),
-                    "corners": c,
-                }
-    return None
+    return find_aruco_marker(img, target_id)
 
 
 def show_status(image_path: Optional[str] = None, webhook_url: str = DEFAULT_WEBHOOK_URL):

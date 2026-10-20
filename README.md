@@ -202,7 +202,7 @@ In your Home Assistant dashboard:
 3. Enter:
    - **Broker**: The IP address of this machine running Docker.
    - **Port**: `1883`
-   - **Username / Password**: Leave blank (anonymous access is enabled by default in `mosquitto/config/mosquitto.conf`).
+   - **Username / Password**: `mosquitto` / `mosquitto` (configured in `mosquitto/config/pwfile` and `.env`).
 4. Home Assistant will immediately discover:
    - `cover.garage_camera_vision`
    - `sensor.garage_camera_door_position` (0% to 100%)
@@ -233,22 +233,23 @@ Scrypted Cameras ──publishes──▶ Mosquitto broker
 1. **Enable the MQTT Plugin** in Scrypted Console → Plugins → MQTT:
    - Broker: `mosquitto` (or the IP of your Mosquitto instance)
    - Port: `1883`
-   - No username/password required if using the bundled Mosquitto
+   - Username: `mosquitto` (or your configured user)
+   - Password: `mosquitto` (or your configured password)
 
 2. **Configure device IDs**: Set `SCRYPTED_MOTION_DEVICE_IDS` in `.env` (comma-separated):
    ```bash
    SCRYPTED_MOTION_DEVICE_IDS=34,41,42
    ```
-   Find your camera device IDs in the Scrypted Devices list. Each camera publishes to `/{id}/motionDetected`.
+   Find your camera device IDs in the Scrypted Devices list. Each camera publishes to `/{id}/motionDetected` by default.
 
-3. **Add the environment variable** to your `.env` (comma-separated device IDs):
+   **Custom topic path** (optional): If your Scrypted instance uses the property topic instead:
    ```bash
-   SCRYPTED_MOTION_DEVICE_IDS=34,41,42
+   SCRYPTED_MOTION_TOPIC_PATTERN=scrypted/device/{did}/property/motionDetected
    ```
 
 ### What Happens on Motion
 
-1. Scrypted camera(s) detect motion → publish `true` to `/{id}/motionDetected` for each active device
+1. Scrypted camera(s) detect motion → publish `true` to the configured motion topic for each active device
 2. Our app subscribes to ALL configured device topics, receives `true`
 3. Publishes `"detected"` to `garage_camera/motion/detected` (available as `binary_sensor.garage_camera_motion` in HA)
 4. Engages fast polling for `TRIGGER_FAST_POLL_DURATION` (default `30s`)

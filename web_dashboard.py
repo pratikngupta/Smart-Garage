@@ -19,20 +19,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import cv2
-import numpy as np
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from detector import (
-    ARUCO_TARGET_ID,
-    _ARUCO_DETECTOR,
     DetectionSmoother,
     detect_garage_status,
+    find_aruco_marker,
     load_calibration,
     save_calibration,
 )
+from ha_mqtt.config import IDLE_INTERVAL, MOVING_INTERVAL, is_fast_mode, SCRYPTED_MOTION_DEVICE_IDS
 from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
 DEFAULT_PORT = int(os.environ.get("WEB_PORT", "8080"))
@@ -90,12 +89,8 @@ class DashboardState:
         self.latest_frame_jpeg: Optional[bytes] = None
         self.frame_id = 0
         self.lowlight = False
-        # Per-Scrypted-camera motion tracking
-        import os
-        _raw_ids = os.environ.get("SCRYPTED_MOTION_DEVICE_IDS", "34")
-        self._scrypted_motion_devices: Dict[int, bool] = {
-            int(x.strip()): False for x in _raw_ids.split(",") if x.strip()
-        }
+        # Per-Scrypted-camera motion tracking (single source of truth: ha_mqtt.config.SCRYPTED_MOTION_DEVICE_IDS)
+        self._scrypted_motion_devices: Dict[int, bool] = {did: False for did in SCRYPTED_MOTION_DEVICE_IDS}
         self._last_motion_device: Optional[int] = None
         self.events: List[Dict[str, Any]] = [
             {
@@ -115,6 +110,12 @@ class DashboardState:
         self.on_trigger_callbacks: List[Any] = []
         self.ws_clients: List[WebSocket] = []
         self.ws_lock = threading.Lock()
+
+    def _is_fast(self, now: float) -> bool:
+        """Determines whether polling should run at fast (moving) interval."""
+        if self.polling_mode == "moving":
+            return True
+        return (now < self.fast_polling_until) or (self.motion != "stationary")
 
     def register_trigger_callback(self, cb):
         self.on_trigger_callbacks.append(cb)
@@ -243,7 +244,7 @@ class DashboardState:
                 self.current_poll_interval = float(poll_interval)
             else:
                 now_ts = time.time()
-                is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
+                is_fast = self._is_fast(now_ts)
                 self.current_poll_interval = self.poll_interval_moving if is_fast else self.poll_interval_idle
 
             if polling_mode is not None:
@@ -252,7 +253,7 @@ class DashboardState:
                     self.fast_polling_until = 0.0
             else:
                 now_ts = time.time()
-                is_fast = (now_ts < self.fast_polling_until) or (self.motion != "stationary")
+                is_fast = self._is_fast(now_ts)
                 self.polling_mode = "moving" if is_fast else "idle"
 
             self.confidence = (
@@ -303,7 +304,7 @@ class DashboardState:
     def get_status_dict(self) -> Dict[str, Any]:
         with self.lock:
             now_ts = time.time()
-            is_fast = (self.polling_mode == "moving") or (now_ts < self.fast_polling_until) or (self.motion != "stationary")
+            is_fast = self._is_fast(now_ts)
             rem = max(0, int(self.fast_polling_until - now_ts))
             current_interval = self.current_poll_interval if self.current_poll_interval else (self.poll_interval_moving if is_fast else self.poll_interval_idle)
             mode = self.polling_mode if self.polling_mode else ("moving" if is_fast else "idle")
@@ -375,7 +376,6 @@ def get_snapshot():
             Path("snapshots/ha_latest_annotated.jpg"),
             Path("snapshots/ha_live.jpg"),
             Path("snapshots/live_tracking_annotated.jpg"),
-            Path("snapshots/snapshot_20261004_141957.jpg"),
         ]:
             if candidate.exists():
                 try:
@@ -489,21 +489,8 @@ def get_calibration_endpoint():
         sample_path = Path("snapshots/ha_live.jpg")
         if sample_path.exists():
             img = cv2.imread(str(sample_path))
-            if img is not None and _ARUCO_DETECTOR is not None:
-                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
-                if ids is not None and len(ids) > 0:
-                    for idx, mid in enumerate(ids.flatten()):
-                        if mid == ARUCO_TARGET_ID:
-                            c = corners[idx][0]
-                            live_marker = {
-                                "id": int(mid),
-                                "center_x": int(round(float(np.mean(c[:, 0])))),
-                                "center_y": int(round(float(np.mean(c[:, 1])))),
-                                "width": int(round(float(np.max(c[:, 0]) - np.min(c[:, 0])))),
-                                "height": int(round(float(np.max(c[:, 1]) - np.min(c[:, 1])))),
-                            }
-                            break
+            if img is not None:
+                live_marker = find_aruco_marker(img)
     except Exception:
         pass
 
@@ -532,19 +519,17 @@ def capture_closed_endpoint():
     try:
         img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
         img = cv2.imread(str(img_path))
-        if img is None or _ARUCO_DETECTOR is None:
+        if img is None:
             return JSONResponse(status_code=500, content={"success": False, "error": "Camera frame read error"})
 
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
-        if ids is None or len(ids) == 0:
+        marker = find_aruco_marker(img)
+        if marker is None:
             return JSONResponse(status_code=400, content={"success": False, "error": "No ArUco marker ID 0 found in frame!"})
 
         h_img, w_img = img.shape[:2]
-        c = corners[0][0]
-        cx = int(round(float(np.mean(c[:, 0]))))
-        cy = int(round(float(np.mean(c[:, 1]))))
-        tag_w = int(round(float(np.max(c[:, 0]) - np.min(c[:, 0]))))
+        cx = marker["center_x"]
+        cy = marker["center_y"]
+        tag_w = marker["width"]
 
         margin_px = max(250, int(tag_w * 4.0))
         x_min = max(0.05, round((cx - margin_px) / float(w_img), 3))
@@ -584,12 +569,10 @@ def capture_open_endpoint():
         y_closed = calib.get("y_closed", 796)
 
         y_open = max(180, int(y_closed - 550))
-        if img is not None and _ARUCO_DETECTOR is not None:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
-            if ids is not None and len(ids) > 0:
-                c = corners[0][0]
-                y_open = int(round(float(np.mean(c[:, 1]))))
+        if img is not None:
+            marker = find_aruco_marker(img)
+            if marker is not None:
+                y_open = marker["center_y"]
 
         updates = {
             "y_open": y_open,
@@ -688,7 +671,7 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
                     motion = "closing"
             last_pct = pct
 
-            is_fast = (time.time() < GLOBAL_STATE.fast_polling_until) or (motion != "stationary")
+            is_fast = is_fast_mode(time.time(), GLOBAL_STATE.fast_polling_until, motion, "moving" if motion != "stationary" else "idle")
             sleep_time = moving_interval if is_fast else idle_interval
 
             img_bytes = temp_annotated.read_bytes() if temp_annotated.exists() else None
@@ -701,16 +684,8 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
             )
         except Exception:
             _SMOOTHER.reset()
-            sample = Path("snapshots/snapshot_20261004_141957.jpg")
-            if sample.exists():
-                try:
-                    res = detect_garage_status(sample, annotate=True, output_annotated_path=temp_annotated)
-                    img_bytes = temp_annotated.read_bytes() if temp_annotated.exists() else None
-                    GLOBAL_STATE.update(res, motion="stationary", jpeg_bytes=img_bytes, poll_interval=idle_interval, polling_mode="idle")
-                except Exception:
-                    pass
 
-        is_fast = (time.time() < GLOBAL_STATE.fast_polling_until) or (last_pct is not None and motion != "stationary")
+        is_fast = is_fast_mode(time.time(), GLOBAL_STATE.fast_polling_until, motion if motion != "stationary" else GLOBAL_STATE.motion, GLOBAL_STATE.polling_mode)
         sleep_time = moving_interval if is_fast else idle_interval
         GLOBAL_STATE.wake_event.wait(timeout=sleep_time)
         GLOBAL_STATE.wake_event.clear()
@@ -764,13 +739,6 @@ def main():
     parser.add_argument("--no-updater", action="store_true", help="Do not run standalone camera polling loop")
 
     args = parser.parse_args()
-
-    sample = Path("snapshots/snapshot_20261004_141957.jpg")
-    if sample.exists():
-        temp_annotated = Path("snapshots/ha_latest_annotated.jpg")
-        res = detect_garage_status(sample, annotate=True, output_annotated_path=temp_annotated)
-        img_bytes = temp_annotated.read_bytes() if temp_annotated.exists() else None
-        GLOBAL_STATE.update(res, motion="stationary", jpeg_bytes=img_bytes)
 
     server_wrapper = start_web_server(
         port=args.port,

@@ -13,9 +13,9 @@ from datetime import datetime
 from pathlib import Path
 import requests
 
-# Default webhook URL from Scrypted
-DEFAULT_WEBHOOK_URL = (
-    "http://YOUR_SERVER_IP:11080/endpoint/@scrypted/webhook/public/34/YOUR_WEBHOOK_TOKEN"
+# Default webhook URL from Scrypted (override via SCRYPTED_WEBHOOK_URL env var)
+DEFAULT_WEBHOOK_URL = os.environ.get(
+    "SCRYPTED_WEBHOOK_URL", "http://YOUR_SERVER_IP:11080/endpoint/@scrypted/webhook/public/34/YOUR_WEBHOOK_TOKEN"
 )
 DEFAULT_OUTPUT_DIR = "snapshots"
 

@@ -200,6 +200,32 @@ def verify_tag_color(img_color: np.ndarray, box: Tuple[int, int, int, int]) -> b
     return green_ratio >= 0.035
 
 
+def find_aruco_marker(img: np.ndarray, target_id: int = ARUCO_TARGET_ID) -> Optional[Dict[str, Any]]:
+    """Detects an ArUco fiducial marker in a raw image frame.
+
+    Returns dict with id, center_x, center_y, width, height, corners or None.
+    """
+    if _ARUCO_DETECTOR is None:
+        return None
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
+    corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
+
+    if ids is not None and len(ids) > 0:
+        for idx, mid in enumerate(ids.flatten()):
+            if mid == target_id or target_id < 0:
+                c = corners[idx][0]
+                return {
+                    "id": int(mid),
+                    "center_x": int(round(float(np.mean(c[:, 0])))),
+                    "center_y": int(round(float(np.mean(c[:, 1])))),
+                    "width": int(round(float(np.max(c[:, 0]) - np.min(c[:, 0])))),
+                    "height": int(round(float(np.max(c[:, 1]) - np.min(c[:, 1])))),
+                    "corners": c,
+                }
+    return None
+
+
 def detect_aruco_marker(
     img_color: np.ndarray,
     target_id: int = ARUCO_TARGET_ID,
@@ -326,7 +352,7 @@ def detect_garage_status(
     Args:
         image_input: File path, bytes, or numpy cv2 image.
         template_path: Path to the CLOSED tag template.
-        threshold: Confidence threshold for match (default: 0.65).
+        threshold: Confidence threshold for match (default: 0.55).
         annotate: If True, draws visual detection box, progress bar & ruler.
         output_annotated_path: Path where annotated image should be saved.
 

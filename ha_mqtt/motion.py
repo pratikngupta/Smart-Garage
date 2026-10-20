@@ -1,8 +1,9 @@
 """Simple Scrypted motion feed handling.
 
-Subscribes to `/{camera_id}/motionDetected` topics that publish "true" or
-"false". True switches the tracker to fast polling mode; false switches it
-back to normal mode (once every camera reports false).
+Subscribes to Scrypted motion topics (configurable via
+SCRYPTED_MOTION_TOPIC_PATTERN, default: /{camera_id}/motionDetected) that
+publish "true" or "false". True switches the tracker to fast polling mode;
+false switches it back to normal mode (once every camera reports false).
 """
 import time
 

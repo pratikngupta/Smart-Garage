@@ -36,20 +36,29 @@ INFERENCE_TOPIC = f"{BASE_TOPIC}/door/inference_ms"
 IMAGE_TOPIC = f"{BASE_TOPIC}/annotated/image"
 MOTION_TOPIC = f"{BASE_TOPIC}/motion/detected"
 
-# Scrypted MQTT plugin topic for motion detection
-# Scrypted's MQTT plugin publishes device property changes to:
-#   scrypted/device/{deviceId}/property/{propertyName}
-# We subscribe to the raw per-camera topic /{camera_id}/motionDetected,
-# which publishes "true" or "false". Supports multiple camera IDs.
+# Scrypted MQTT motion topic pattern
+# Default: raw per-camera topic /{did}/motionDetected (publishes "true"/"false")
+# Override for Scrypted property topic: scrypted/device/{did}/property/motionDetected
+SCRYPTED_MOTION_TOPIC_PATTERN = os.environ.get(
+    "SCRYPTED_MOTION_TOPIC_PATTERN", "/{did}/motionDetected"
+)
 _RAW_DEVICE_IDS = os.environ.get("SCRYPTED_MOTION_DEVICE_IDS", "34")
 SCRYPTED_MOTION_DEVICE_IDS = [
     int(x.strip()) for x in _RAW_DEVICE_IDS.split(",") if x.strip()
 ]
 SCRYPTED_MOTION_TOPICS = [
-    f"/{did}/motionDetected" for did in SCRYPTED_MOTION_DEVICE_IDS
+    SCRYPTED_MOTION_TOPIC_PATTERN.format(did=did)
+    for did in SCRYPTED_MOTION_DEVICE_IDS
 ]
 
 # Polling intervals
 IDLE_INTERVAL = float(os.environ.get("POLL_INTERVAL_IDLE", "3.0"))  # Seconds when stationary
 MOVING_INTERVAL = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))  # Seconds when moving
 TRIGGER_FAST_POLL_DURATION = float(os.environ.get("TRIGGER_FAST_POLL_DURATION", "30.0"))  # Fast mode duration after button trigger or motion
+
+
+def is_fast_mode(now: float, fast_polling_until: float, motion: str, polling_mode: str) -> bool:
+    """Determines whether the tracker should poll at fast (moving) interval."""
+    if polling_mode == "moving":
+        return True
+    return (now < fast_polling_until) or (motion != "stationary")

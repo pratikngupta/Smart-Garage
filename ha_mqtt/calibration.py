@@ -1,14 +1,11 @@
-"""Live ArUco-based calibration handlers (CLOSED baseline & OPEN limit)."""
+"""Live calibration handlers (CLOSED baseline & OPEN limit)."""
 import json
 import sys
-
-import cv2
-import numpy as np
 
 from snapshot import take_snapshot
 
 from .config import CALIBRATE_RESULT_TOPIC
-from detector import _ARUCO_DETECTOR, load_calibration, save_calibration
+from detector import find_aruco_marker, load_calibration, save_calibration
 
 
 def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
@@ -21,7 +18,7 @@ def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
             timeout=5,
         )
         img = cv2.imread(str(img_path))
-        if img is None or _ARUCO_DETECTOR is None:
+        if img is None:
             err_msg = "Camera snapshot read error during calibration"
             print(f"[!] {err_msg}", file=sys.stderr)
             client.publish(
@@ -31,9 +28,8 @@ def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
             )
             return
 
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
-        if ids is None or len(ids) == 0:
+        marker = find_aruco_marker(img)
+        if marker is None:
             err_msg = "No ArUco marker ID 0 found in frame for closed calibration"
             print(f"[!] {err_msg}", file=sys.stderr)
             client.publish(
@@ -44,10 +40,9 @@ def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
             return
 
         h_img, w_img = img.shape[:2]
-        c = corners[0][0]
-        cx = int(round(float(np.mean(c[:, 0]))))
-        cy = int(round(float(np.mean(c[:, 1]))))
-        tag_w = int(round(float(np.max(c[:, 0]) - np.min(c[:, 0]))))
+        cx = marker["center_x"]
+        cy = marker["center_y"]
+        tag_w = marker["width"]
 
         margin_px = max(250, int(tag_w * 4.0))
         x_min = max(0.05, round((cx - margin_px) / float(w_img), 3))
@@ -97,12 +92,10 @@ def calibrate_open(client, smoother, webhook_url: str, wake_event) -> None:
         y_closed = calib.get("y_closed", 796)
 
         y_open = max(180, int(y_closed - 550))
-        if img is not None and _ARUCO_DETECTOR is not None:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
-            if ids is not None and len(ids) > 0:
-                c = corners[0][0]
-                y_open = int(round(float(np.mean(c[:, 1]))))
+        if img is not None:
+            marker = find_aruco_marker(img)
+            if marker is not None:
+                y_open = marker["center_y"]
 
         updates = {
             "y_open": y_open,
