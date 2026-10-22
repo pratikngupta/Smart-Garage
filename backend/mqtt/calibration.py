@@ -2,10 +2,10 @@
 import json
 import sys
 
-from snapshot import take_snapshot
+from backend.vision.snapshot import take_snapshot
 
 from .config import CALIBRATE_RESULT_TOPIC
-from detector import find_aruco_marker, load_calibration, save_calibration
+from backend.vision.detector import find_aruco_marker, load_calibration, save_calibration
 
 
 def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:

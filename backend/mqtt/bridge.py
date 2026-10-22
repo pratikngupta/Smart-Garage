@@ -10,9 +10,9 @@ from typing import Optional
 import paho.mqtt.client as mqtt
 import requests
 
-from detector import DetectionSmoother, save_calibration
-from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
-from web_dashboard import GLOBAL_STATE, start_web_server
+from backend.vision.detector import DetectionSmoother, save_calibration
+from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+from backend.web.web_dashboard import GLOBAL_STATE, start_web_server
 
 from . import calibration as cal
 from .config import (

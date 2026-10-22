@@ -19,14 +19,14 @@ go to [README.md](README.md).
         ┌───────────────────┘          └───────────────────┐
         │                                                  │
 ┌───────▼────────┐                            ┌────────────▼────────┐
-│  ha_mqtt/      │                            │  web_dashboard.py   │
+│  backend/mqtt  │                            │  backend/web        │
 │  Bridge loop   │◄─────shares───────────────►│  GLOBAL_STATE       │
 │                │       thread-safe dict       │  (lock-protected) │
 │  - subscribes  │                            └────────────┬────────┘
 │    to motion   │                                         │
 │  - detects     │                    ┌────────────────────┼────────────────────┐
 │    ArUco via   │                    │                    │                    │
-│    detector.py │                    │                    │                    │
+│    vision/     │                    │                    │                    │
 │  - publishes   │                    │                    │                    │
 │    to HA       │                    ▼                    ▼                    ▼
 └───────┬────────┐            ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
@@ -77,9 +77,9 @@ Preprocessing pipeline:
 - Low-light frames → gamma correction (LUT-based, 0.55) → aggressive CLAHE
 - Both paths check mean brightness to decide which to use
 
-### `ha_mqtt/` — Home Assistant Integration Package
+### `backend/mqtt/` — Home Assistant Integration Package
 
-Split from the original monolithic `ha_mqtt.py`. Four modules plus config:
+Modular MQTT implementation containing five components:
 
 **config.py** — Everything is a constant. Reads env vars at import time.
 - `SCRYPTED_MOTION_DEVICE_IDS` — parsed from env var, comma-separated
@@ -107,7 +107,7 @@ Called once at startup so HA creates everything automatically.
 - `is_motion_topic(topic)` checks if a topic belongs to a Scrypted camera
 - `parse_motion(payload)` normalizes "true"/"false"/"TRUE"/"1"/etc.
 
-### `web_dashboard.py` — HTTP Server + State Machine
+### `backend/web/` — HTTP Server + State Machine
 
 Serves three purposes simultaneously:
 
@@ -204,10 +204,10 @@ the box for some setups but nearly everyone needs to run calibration first.
 
 | Mode | What runs | Use case |
 |---|---|---|
-| Docker Compose | Mosquitto + tracker + dashboard | Production, single machine |
-| Python (ha_mqtt) | Bridge + embedded dashboard | Development, external Mosquitto |
-| Python (web_dashboard) | Dashboard only, with updater | Quick standalone use |
-| CLI only | `detector.py`, `snapshot.py`, `calibrate.py` | Cron jobs, automations |
+| Docker Compose | Tracker + embedded dashboard | Production container deployment |
+| Python (`backend`) | Bridge + embedded dashboard | Local development / direct host |
+| Python (`backend.web`) | Dashboard only, with updater | Quick standalone use |
+| CLI only | `backend.vision`, `backend.scripts` | Testing, setup, automations |
 
 ## Key Design Decisions
 

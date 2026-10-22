@@ -1,4 +1,4 @@
-"""CLI entrypoint for the Home Assistant MQTT bridge (python -m ha_mqtt)."""
+"""CLI entrypoint for the Home Assistant MQTT bridge (python -m backend or python -m backend.mqtt)."""
 import argparse
 import sys
 
@@ -8,7 +8,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(line_buffering=True)
 
-from snapshot import DEFAULT_WEBHOOK_URL  # noqa: E402
+from backend.vision.snapshot import DEFAULT_WEBHOOK_URL  # noqa: E402
 
 from .bridge import HomeAssistantMQTTBridge  # noqa: E402
 from .config import (  # noqa: E402

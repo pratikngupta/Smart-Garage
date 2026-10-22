@@ -1,5 +1,4 @@
 """Home Assistant MQTT bridge package for the garage camera door tracker."""
-from .bridge import HomeAssistantMQTTBridge
 from .config import (
     DEFAULT_MQTT_BROKER,
     DEFAULT_MQTT_CLIENT_ID,
@@ -10,7 +9,6 @@ from .config import (
     SCRYPTED_MOTION_TOPIC_PATTERN,
     SCRYPTED_MOTION_TOPICS,
 )
-from .motion import MotionTracker
 
 __all__ = [
     "HomeAssistantMQTTBridge",
@@ -24,3 +22,15 @@ __all__ = [
     "SCRYPTED_MOTION_TOPIC_PATTERN",
     "SCRYPTED_MOTION_TOPICS",
 ]
+
+
+def __getattr__(name: str):
+    if name == "HomeAssistantMQTTBridge":
+        from .bridge import HomeAssistantMQTTBridge
+
+        return HomeAssistantMQTTBridge
+    if name == "MotionTracker":
+        from .motion import MotionTracker
+
+        return MotionTracker
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

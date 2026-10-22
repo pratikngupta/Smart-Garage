@@ -1,5 +1,5 @@
 services:
-   garage-camera-ha:
+  garage-camera-ha:
     build: .
     container_name: garage_camera_ha
     restart: unless-stopped
@@ -12,8 +12,8 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - WEB_PORT=${WEB_PORT:-8080}
-      # Connects directly to the internal mosquitto container by default
-      - MQTT_BROKER=${MQTT_BROKER:-mosquitto}
+      # External MQTT broker (configure host/IP in .env)
+      - MQTT_BROKER=${MQTT_BROKER:-localhost}
       - MQTT_PORT=${MQTT_PORT:-1883}
       - MQTT_CLIENT_ID=${MQTT_CLIENT_ID:-garage}
       - MQTT_USER=${MQTT_USER:-}

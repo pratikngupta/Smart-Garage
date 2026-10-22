@@ -24,15 +24,15 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from detector import (
+from backend.vision.detector import (
     DetectionSmoother,
     detect_garage_status,
     find_aruco_marker,
     load_calibration,
     save_calibration,
 )
-from ha_mqtt.config import IDLE_INTERVAL, MOVING_INTERVAL, is_fast_mode, SCRYPTED_MOTION_DEVICE_IDS
-from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+from backend.mqtt.config import IDLE_INTERVAL, MOVING_INTERVAL, is_fast_mode, SCRYPTED_MOTION_DEVICE_IDS
+from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
 DEFAULT_PORT = int(os.environ.get("WEB_PORT", "8080"))
 DEFAULT_HOST = os.environ.get("WEB_HOST", "0.0.0.0")
@@ -633,7 +633,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 # Mount static files compiled by Vite into frontend/dist
-DIST_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
+DIST_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 if DIST_DIR.exists():
     app.mount("/", StaticFiles(directory=str(DIST_DIR), html=True), name="static")
 

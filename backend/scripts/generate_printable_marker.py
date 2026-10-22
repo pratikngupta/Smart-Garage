@@ -232,7 +232,7 @@ def generate_square_template(output_path: Path):
 
 
 def main():
-    templates_dir = Path(__file__).resolve().parent / "templates"
+    templates_dir = Path(__file__).resolve().parents[2] / "templates"
     templates_dir.mkdir(parents=True, exist_ok=True)
 
     pdf_path = templates_dir / "aruco_marker_letter.pdf"
@@ -248,7 +248,7 @@ def main():
     # Verification: Ensure OpenCV ArUco detector detects ID 0 with 100% confidence
     test_img = cv2.imread(str(png_path))
     gray = cv2.cvtColor(test_img, cv2.COLOR_BGR2GRAY)
-    from detector import _ARUCO_DETECTOR
+    from backend.vision.detector import _ARUCO_DETECTOR
 
     corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
     if ids is not None and 0 in ids.flatten():

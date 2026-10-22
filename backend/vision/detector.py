@@ -20,9 +20,11 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 import cv2
 import numpy as np
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
 # Path to the reference CLOSED tag template
-DEFAULT_TEMPLATE_PATH = Path(__file__).parent / "templates" / "closed_tag.png"
-DEFAULT_CALIBRATION_PATH = Path(__file__).parent / "calibration.json"
+DEFAULT_TEMPLATE_PATH = PROJECT_ROOT / "templates" / "closed_tag.png"
+DEFAULT_CALIBRATION_PATH = PROJECT_ROOT / "calibration.json"
 
 # Default calibration configuration for garage door vertical travel (based on 2304x1296 camera feed)
 DEFAULT_CALIBRATION: Dict[str, Any] = {
@@ -803,7 +805,10 @@ def track_garage_door(
         timeout: Network timeout per frame in seconds.
         on_update: Optional callback called on each detection.
     """
-    from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+    try:
+        from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+    except ImportError:
+        from .snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
     url = webhook_url or DEFAULT_WEBHOOK_URL
     start_time = time.time()
@@ -962,7 +967,10 @@ def main():
 
     if args.live or image_path is None:
         try:
-            from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+            try:
+                from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+            except ImportError:
+                from .snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
             print("Capturing live snapshot from camera...")
             captured = take_snapshot(

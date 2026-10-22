@@ -146,7 +146,10 @@ def main():
         )
 
         if args.check or args.annotate:
-            from detector import detect_garage_status
+            try:
+                from backend.vision.detector import detect_garage_status
+            except ImportError:
+                from .detector import detect_garage_status
 
             annotated_out = None
             if args.annotate:

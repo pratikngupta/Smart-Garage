@@ -11,7 +11,7 @@ Home Assistant auto-discovers entities via MQTT Discovery.
 
 ## Core Modules
 
-### `ha_mqtt/` — Home Assistant Integration
+### `backend/mqtt/` — Home Assistant Integration
 
 This is the main production service. It runs in the background, polls the camera, and publishes
 to Home Assistant over MQTT.
@@ -44,7 +44,7 @@ to Home Assistant over MQTT.
 - Motion is cleared globally only when every configured camera reports `false`
 - Supports custom topic pattern via `SCRYPTED_MOTION_TOPIC_PATTERN` env var
 
-### `web_dashboard.py` — Web Server & State Management
+### `backend/web/web_dashboard.py` — Web Server & State Management
 
 FastAPI server on port 8080. Runs the React SPA, exposes REST and WebSocket endpoints,
 and maintains `GLOBAL_STATE` — the single shared state object.
@@ -77,7 +77,7 @@ motion_detected ──vision──► opening/closing/stationary
 The `motion_detected` intermediate state bridges the gap between Scrypted's motion detection
 and the vision system catching up with the actual door position.
 
-### `detector.py` — Computer Vision Engine
+### `backend/vision/detector.py` — Computer Vision Engine
 
 OpenCV-based marker detection and position interpolation.
 
@@ -194,14 +194,14 @@ python3 -m venv .venv && source .venv/bin/activate && pip install -r requirement
 cd frontend && npm install && npm run build
 
 # Run services
-python -m ha_mqtt                       # MQTT bridge + embedded dashboard
-python web_dashboard.py --port 8080     # Dashboard only
-docker compose up -d                    # Docker (Mosquitto + tracker)
+python -m backend                                # MQTT bridge + embedded dashboard
+python -m backend.web.web_dashboard --port 8080 # Dashboard only
+docker compose up -d                             # Vision tracker in Docker
 
 # CLI tools
-./.venv/bin/python calibrate.py --wizard
-./.venv/bin/python detector.py --track
-./.venv/bin/python snapshot.py --check
+./.venv/bin/python -m backend.scripts.calibrate --wizard
+./.venv/bin/python -m backend.vision.detector --track
+./.venv/bin/python -m backend.vision.snapshot --check
 ```
 
 ## Exit Codes (CLI Tools)

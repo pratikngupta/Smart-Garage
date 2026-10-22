@@ -35,4 +35,4 @@ COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 EXPOSE 8080
 
 # Run the Home Assistant MQTT Bridge & FastAPI Web Server
-CMD ["python", "-u", "-m", "ha_mqtt"]
+CMD ["python", "-u", "-m", "backend"]

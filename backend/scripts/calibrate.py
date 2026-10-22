@@ -21,14 +21,14 @@ from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from detector import (
+from backend.vision.detector import (
     ARUCO_TARGET_ID,
     detect_garage_status,
     find_aruco_marker,
     load_calibration,
     save_calibration,
 )
-from snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
 
 def capture_frame(

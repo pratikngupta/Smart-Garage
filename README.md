@@ -17,21 +17,20 @@ That's it.
 ### Prerequisites
 
 - A camera that can send snapshots via HTTP (Scrypted webhook, RTSP stream, anything)
-- An MQTT broker (Mosquitto is included in Docker Compose)
+- An MQTT broker (external Mosquitto, EMQX, Home Assistant addon, etc.)
 - Home Assistant (optional, but that's the whole point)
 
 ### One-command setup
 
 ```bash
 cp .env.example .env
-# Edit .env if your webhook URL or MQTT broker is somewhere other than the defaults
+# Edit .env with your camera webhook URL and MQTT broker host/credentials
 docker compose up -d
 ```
 
-That starts Mosquitto, the vision tracker, and a web dashboard at `http://<ip>:8080`.
+That starts the vision tracker and web dashboard at `http://<ip>:9090` (or `http://<ip>:8080`).
 
-Point your Home Assistant MQTT integration at `http://<ip>:1883` with credentials `mosquitto`/`mosquitto`
-(or whatever you set in `.env`). Home Assistant auto-discovers all entities.
+The bridge connects to your MQTT broker and Home Assistant automatically discovers all entities.
 
 ## Calibrate
 
@@ -40,14 +39,14 @@ in your camera's frame.
 
 ```bash
 # Interactive wizard (recommended for first setup)
-./.venv/bin/python calibrate.py --wizard
+./.venv/bin/python -m backend.scripts.calibrate --wizard
 
 # Or set each bound manually
-./.venv/bin/python calibrate.py --set-closed   # run when the door is fully closed
-./.venv/bin/python calibrate.py --set-open     # run when the door is fully open
+./.venv/bin/python -m backend.scripts.calibrate --set-closed   # run when the door is fully closed
+./.venv/bin/python -m backend.scripts.calibrate --set-open     # run when the door is fully open
 
 # Check calibration against a live snapshot
-./.venv/bin/python calibrate.py --status
+./.venv/bin/python -m backend.scripts.calibrate --status
 ```
 
 Calibration lives in `calibration.json` and gets hot-reloaded everywhere — no restart needed.
@@ -169,11 +168,11 @@ The MQTT bridge publishes Auto-Discovery topics, so HA creates these automatical
 |---|---|---|
 | `WEB_PORT` | `8080` | Dashboard HTTP port |
 | `SCRYPTED_WEBHOOK_URL` | *(your webhook)* | Camera snapshot endpoint |
-| `MQTT_BROKER` | `mosquitto` | Broker hostname |
+| `MQTT_BROKER` | `localhost` | Broker hostname or IP |
 | `MQTT_PORT` | `1883` | Broker port |
 | `MQTT_CLIENT_ID` | `garage` | Client ID sent to MQTT broker |
-| `MQTT_USER` | `mosquitto` | Username |
-| `MQTT_PASSWORD` | `mosquitto` | Password |
+| `MQTT_USER` | *(empty)* | Username |
+| `MQTT_PASSWORD` | *(empty)* | Password |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | HA discovery prefix |
 | `SCRYPTED_MOTION_DEVICE_IDS` | `34` | Comma-separated camera IDs for motion |
 | `SCRYPTED_MOTION_TOPIC_PATTERN` | `/{did}/motionDetected` | Motion topic pattern |
@@ -200,7 +199,7 @@ python3 -m venv .venv && source .venv/bin/activate && pip install -r requirement
 cd frontend && npm install && npm run build
 
 # Run services
-python -m ha_mqtt                     # MQTT bridge + dashboard
-python web_dashboard.py --port 8080   # Dashboard only (with updater)
-docker compose up -d                  # Everything in Docker
+python -m backend                                # MQTT bridge + dashboard
+python -m backend.web.web_dashboard --port 8080 # Dashboard only (with updater)
+docker compose up -d                             # Vision tracker in Docker
 ```
