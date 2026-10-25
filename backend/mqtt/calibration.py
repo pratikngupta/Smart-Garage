@@ -2,6 +2,8 @@
 import json
 import sys
 
+import cv2
+
 from backend.vision.snapshot import take_snapshot
 
 from .config import CALIBRATE_RESULT_TOPIC
