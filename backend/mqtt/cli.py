@@ -22,10 +22,11 @@ from .config import (  # noqa: E402
     DEFAULT_MQTT_USER,
     DEFAULT_TRIGGER_BUTTON,
     DEFAULT_WEB_PORT,
+    env_flag,
 )
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run Garage Door Camera tracker as a Home Assistant MQTT Bridge."
     )
@@ -92,12 +93,26 @@ def main():
         help=f"Port for real-time web dashboard (default: {DEFAULT_WEB_PORT})",
     )
     parser.add_argument(
-        "--no-web",
-        action="store_true",
-        help="Disable embedded web dashboard",
+        "--web",
+        dest="enable_web",
+        action=argparse.BooleanOptionalAction,
+        default=env_flag("WEB_DASHBOARD_ENABLED", False),
+        help=(
+            "Enable the embedded web dashboard (--web / --no-web). Defaults to "
+            "WEB_DASHBOARD_ENABLED, which is off unless set to true/1/yes/on."
+        ),
     )
 
-    args = parser.parse_args()
+    return parser
+
+
+def parse_args(argv: list | None = None) -> argparse.Namespace:
+    """Parse CLI arguments; the dashboard default is read from the environment."""
+    return build_parser().parse_args(argv)
+
+
+def main():
+    args = parse_args()
 
     print("\n" + "=" * 60, flush=True)
     print("   GARAGE CAMERA VISION TRACKER - HOME ASSISTANT BRIDGE", flush=True)
@@ -107,7 +122,7 @@ def main():
     print(f"  Camera Webhook     : {args.url}", flush=True)
     print(f"  Discovery Prefix   : {args.discovery_prefix}", flush=True)
     print(f"  Publish Camera Feed: {not args.no_camera}", flush=True)
-    print(f"  Web Dashboard Port : {args.web_port if not args.no_web else 'Disabled'}", flush=True)
+    print(f"  Web Dashboard      : {'Enabled' if args.enable_web else 'Disabled'} on port {args.web_port}", flush=True)
     if args.ha_url:
         print(f"  HA Control URL     : {args.ha_url}", flush=True)
         print(f"  HA Trigger Button  : {args.trigger_button}", flush=True)
@@ -126,7 +141,7 @@ def main():
         ha_token=args.ha_token,
         trigger_button=args.trigger_button,
         web_port=args.web_port,
-        enable_web=not args.no_web,
+        enable_web=args.enable_web,
     )
 
     bridge.connect()

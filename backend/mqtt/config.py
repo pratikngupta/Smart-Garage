@@ -4,7 +4,7 @@ import os
 TruthyEnvValues = {"1", "true", "yes", "on"}
 
 
-def _env_flag(name: str, default: bool = False) -> bool:
+def env_flag(name: str, default: bool = False) -> bool:
     """Read a boolean environment variable. Unset or empty means `default`.
 
     Accepted truthy values (case-insensitive, whitespace ignored): 1, true, yes, on.
@@ -26,7 +26,7 @@ DEFAULT_DISCOVERY_PREFIX = os.environ.get("MQTT_DISCOVERY_PREFIX", "homeassistan
 DEFAULT_WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
 DEFAULT_WEB_HOST = os.environ.get("WEB_HOST", "0.0.0.0")
 # The dashboard is opt-in: Home Assistant/MQTT is the primary control surface.
-DEFAULT_WEB_ENABLED = _env_flag("WEB_DASHBOARD_ENABLED", False)
+DEFAULT_WEB_ENABLED = env_flag("WEB_DASHBOARD_ENABLED", False)
 
 # Optional Home Assistant REST API integration for button trigger
 DEFAULT_HA_URL = os.environ.get("HA_URL", "")  # e.g. "http://10.0.0.100:8123"
