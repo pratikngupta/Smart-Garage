@@ -50,7 +50,7 @@ go to [README.md](README.md).
    - Reads its vertical center pixel
    - Interpolates between calibrated y_closed and y_open
    - Applies `DetectionSmoother` for temporal stability
-3. Results flow into `DashboardState` (a single shared object in `web_dashboard.py`)
+3. Results flow into `DashboardState` (a single shared object in `backend/state.py`)
 4. From there:
    - The MQTT bridge reads state and publishes to Home Assistant
    - The web server streams to the React SPA via WebSocket
@@ -107,20 +107,21 @@ Called once at startup so HA creates everything automatically.
 - `is_motion_topic(topic)` checks if a topic belongs to a Scrypted camera
 - `parse_motion(payload)` normalizes "true"/"false"/"TRUE"/"1"/etc.
 
-### `backend/web/` — HTTP Server + State Machine
+### `backend/state.py` — State Container
 
-Serves three purposes simultaneously:
+`DashboardState` (`GLOBAL_STATE`) holds all live telemetry. Thread-safe with a reentrant lock.
+Both the MQTT bridge and the dashboard modify this same object. It imports nothing from the web
+stack, so the tracker runs without FastAPI/uvicorn when the dashboard is switched off.
 
-1. **State container** — `DashboardState` (`GLOBAL_STATE`) holds all live telemetry.
-   Thread-safe with a reentrant lock. Both the MQTT bridge and background updater
-   modify this same object.
+### `backend/web/` — HTTP Server (optional)
 
-2. **HTTP server** — FastAPI app serving:
+Started only when `WEB_DASHBOARD_ENABLED` is true. Serves two purposes:
+1. **HTTP server** — FastAPI app serving:
    - Static React SPA from `frontend/dist`
    - REST endpoints for status, snapshots, triggers, calibration
    - WebSocket endpoint for real-time telemetry push
 
-3. **Background updater** — `run_standalone_updater` runs a loop when the web server
+2. **Background updater** — `run_standalone_updater` runs a loop when the web server
    is used standalone. Polls the camera, runs detection, updates state.
 
 State transitions:
@@ -204,8 +205,8 @@ the box for some setups but nearly everyone needs to run calibration first.
 
 | Mode | What runs | Use case |
 |---|---|---|
-| Docker Compose | Tracker + embedded dashboard | Production container deployment |
-| Python (`backend`) | Bridge + embedded dashboard | Local development / direct host |
+| Docker Compose | Tracker (dashboard off unless `WEB_DASHBOARD_ENABLED=true`) | Production container deployment |
+| Python (`backend`) | Bridge; dashboard only with `--web` / env var | Local development / direct host |
 | Python (`backend.web`) | Dashboard only, with updater | Quick standalone use |
 | CLI only | `backend.vision`, `backend.scripts` | Testing, setup, automations |
 

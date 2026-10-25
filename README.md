@@ -28,7 +28,9 @@ cp .env.example .env
 docker compose up -d
 ```
 
-That starts the vision tracker and web dashboard at `http://<ip>:9090` (or `http://<ip>:8080`).
+That starts the vision tracker and connects it to Home Assistant over MQTT. The web dashboard
+is **off by default** — set `WEB_DASHBOARD_ENABLED=true` in `.env` to also serve it at
+`http://<ip>:9090` (or `http://<ip>:8080`).
 
 The bridge connects to your MQTT broker and Home Assistant automatically discovers all entities.
 
@@ -121,7 +123,19 @@ Exit codes are designed for cron or HA automations:
 
 ## Web Dashboard
 
-Built into the tracker. Dark mode, glassmorphism, live HUD overlay on the camera feed.
+Built into the tracker but **off by default** — everything you need day-to-day is in Home
+Assistant (covers, sensors, buttons, calibration). Turn it on when you want to watch the
+vision pipeline directly:
+
+```bash
+WEB_DASHBOARD_ENABLED=true docker compose up -d   # container
+./.venv/bin/python -m backend --web               # local run
+```
+
+Calibration, door commands, scans and the disable switch all work through MQTT whether or not
+the dashboard is running.
+
+When enabled, it is a dark-mode HUD with glassmorphism over the live camera feed:
 
 - Live door simulation (slats move with the actual door)
 - Circular elevation gauge
@@ -141,10 +155,10 @@ REST API is available too:
 | `/api/scan` | POST | Force a camera scan |
 | `/api/trigger` | POST | Trigger the door (engages fast polling) |
 
-Standalone mode:
+Standalone mode (dashboard only, with its own camera polling loop):
 
 ```bash
-./.venv/bin/python web_dashboard.py --port 8080
+./.venv/bin/python -m backend.web.web_dashboard --port 8080
 ```
 
 ## Home Assistant Entities
@@ -166,7 +180,8 @@ The MQTT bridge publishes Auto-Discovery topics, so HA creates these automatical
 
 | Variable | Default | What |
 |---|---|---|
-| `WEB_PORT` | `8080` | Dashboard HTTP port |
+| `WEB_DASHBOARD_ENABLED` | `false` | Start the embedded web dashboard (`true/1/yes/on`) |
+| `WEB_PORT` | `8080` | Dashboard HTTP port (only used when enabled) |
 | `SCRYPTED_WEBHOOK_URL` | *(your webhook)* | Camera snapshot endpoint |
 | `MQTT_BROKER` | `localhost` | Broker hostname or IP |
 | `MQTT_PORT` | `1883` | Broker port |

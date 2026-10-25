@@ -6,8 +6,8 @@ The system replaces mechanical garage door sensors with a camera-based tracker. 
 ArUco marker on the door panel gives the system a fixed reference point. OpenCV reads the
 marker's position in each frame and converts it to a door elevation percentage (0–100%).
 
-Data flows: camera → snapshot.py → detector.py → DashboardState → MQTT bridge + web dashboard.
-Home Assistant auto-discovers entities via MQTT Discovery.
+Data flows: camera → snapshot.py → detector.py → DashboardState (`backend/state.py`) → MQTT bridge
+(+ web dashboard, only if enabled). Home Assistant auto-discovers entities via MQTT Discovery.
 
 ## Core Modules
 
@@ -44,10 +44,16 @@ to Home Assistant over MQTT.
 - Motion is cleared globally only when every configured camera reports `false`
 - Supports custom topic pattern via `SCRYPTED_MOTION_TOPIC_PATTERN` env var
 
-### `backend/web/web_dashboard.py` — Web Server & State Management
+### `backend/state.py` — Shared Telemetry State
 
-FastAPI server on port 8080. Runs the React SPA, exposes REST and WebSocket endpoints,
-and maintains `GLOBAL_STATE` — the single shared state object.
+`DashboardState` / `GLOBAL_STATE`: the single shared state object the bridge and the dashboard
+both use. Thread-safe, no web-framework imports — so the tracker can run without FastAPI and
+uvicorn ever being loaded.
+
+### `backend/web/web_dashboard.py` — Web Server (optional)
+
+FastAPI server, started only when `WEB_DASHBOARD_ENABLED` is true. Runs the React SPA, exposes
+REST and WebSocket endpoints, and reads/writes `GLOBAL_STATE` from `backend/state.py`.
 
 **Endpoints:**
 
@@ -179,7 +185,8 @@ Vite + React SPA. Dark glassmorphism theme. Served from `frontend/dist`.
 | `POLL_INTERVAL_IDLE` | `3.0` | Seconds between scans when stationary |
 | `POLL_INTERVAL_MOVING` | `0.8` | Seconds between scans when moving |
 | `TRIGGER_FAST_POLL_DURATION` | `30.0` | Fast polling window after trigger/motion |
-| `WEB_PORT` | `8080` | HTTP port for dashboard |
+| `WEB_DASHBOARD_ENABLED` | `false` | Start the embedded dashboard (`true/1/yes/on`) |
+| `WEB_PORT` | `8080` | HTTP port for dashboard (only when enabled) |
 | `HA_URL` | `""` | Home Assistant URL |
 | `HA_TOKEN` | `""` | HA long-lived access token |
 | `HA_TRIGGER_BUTTON` | *(see .env.example)* | Physical actuator entity in HA |
@@ -194,9 +201,13 @@ python3 -m venv .venv && source .venv/bin/activate && pip install -r requirement
 cd frontend && npm install && npm run build
 
 # Run services
-python -m backend                                # MQTT bridge + embedded dashboard
+python -m backend                                # MQTT bridge (dashboard off by default)
+python -m backend --web                          # same, with the dashboard enabled
 python -m backend.web.web_dashboard --port 8080 # Dashboard only
 docker compose up -d                             # Vision tracker in Docker
+
+# Tests (stdlib unittest, no extra dependency)
+.venv/bin/python -m unittest discover -s tests -t . -v
 
 # CLI tools
 ./.venv/bin/python -m backend.scripts.calibrate --wizard

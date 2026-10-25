@@ -12,6 +12,8 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - WEB_PORT=${WEB_PORT:-8080}
+      # Web dashboard is opt-in; Home Assistant/MQTT is the control surface
+      - WEB_DASHBOARD_ENABLED=${WEB_DASHBOARD_ENABLED:-false}
       # External MQTT broker (configure host/IP in .env)
       - MQTT_BROKER=${MQTT_BROKER:-localhost}
       - MQTT_PORT=${MQTT_PORT:-1883}
