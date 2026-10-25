@@ -10,9 +10,9 @@ from typing import Optional
 import paho.mqtt.client as mqtt
 import requests
 
+from backend.state import GLOBAL_STATE
 from backend.vision.detector import DetectionSmoother, save_calibration
 from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
-from backend.web.web_dashboard import GLOBAL_STATE, start_web_server
 
 from . import calibration as cal
 from .config import (
@@ -32,6 +32,7 @@ from .config import (
     DEFAULT_MQTT_PORT,
     DEFAULT_MQTT_USER,
     DEFAULT_TRIGGER_BUTTON,
+    DEFAULT_WEB_ENABLED,
     DEFAULT_WEB_PORT,
     IDLE_INTERVAL,
     IMAGE_TOPIC,
@@ -68,7 +69,7 @@ class HomeAssistantMQTTBridge:
         ha_token: str = DEFAULT_HA_TOKEN,
         trigger_button: str = DEFAULT_TRIGGER_BUTTON,
         web_port: int = DEFAULT_WEB_PORT,
-        enable_web: bool = True,
+        enable_web: bool = DEFAULT_WEB_ENABLED,
     ):
         self.broker = broker
         self.port = port
@@ -363,6 +364,26 @@ class HomeAssistantMQTTBridge:
         raise RuntimeError(f"Could not connect to MQTT broker at {self.broker}:{self.port} after {max_retries} attempts.")
 
     # ------------------------------------------------------------------
+    # Web dashboard
+    # ------------------------------------------------------------------
+
+    def _start_web_server(self):
+        """Start the embedded dashboard, or return None when it is disabled.
+
+        The web stack is imported inside this method on purpose: with the
+        dashboard switched off, FastAPI/uvicorn never enter the process.
+        """
+        if not self.enable_web:
+            return None
+        try:
+            from backend.web.web_dashboard import start_web_server
+
+            return start_web_server(port=self.web_port, host="0.0.0.0", start_updater=False)
+        except Exception as e:
+            print(f"Warning: Failed to start web dashboard server on port {self.web_port}: {e}", file=sys.stderr)
+            return None
+
+    # ------------------------------------------------------------------
     # Main tracking loop
     # ------------------------------------------------------------------
 
@@ -373,11 +394,7 @@ class HomeAssistantMQTTBridge:
         print(f"  Movement Polling Interval: {MOVING_INTERVAL}s", flush=True)
         print("  Press Ctrl+C to stop.\n", flush=True)
 
-        if self.enable_web:
-            try:
-                self.web_server = start_web_server(port=self.web_port, host="0.0.0.0", start_updater=False)
-            except Exception as e:
-                print(f"Warning: Failed to start web dashboard server on port {self.web_port}: {e}", file=sys.stderr)
+        self.web_server = self._start_web_server()
 
         temp_annotated = Path("snapshots/ha_latest_annotated.jpg")
 
