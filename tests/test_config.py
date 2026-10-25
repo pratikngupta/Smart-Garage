@@ -10,13 +10,13 @@ from backend.mqtt import config
 class EnvFlagTests(TestCase):
     def _flag(self, value):
         with patch.dict(os.environ, {"WEB_DASHBOARD_ENABLED": value}, clear=False):
-            return config._env_flag("WEB_DASHBOARD_ENABLED", False)
+            return config.env_flag("WEB_DASHBOARD_ENABLED", False)
 
     def test_unset_is_false(self):
         env = dict(os.environ)
         env.pop("WEB_DASHBOARD_ENABLED", None)
         with patch.dict(os.environ, env, clear=True):
-            assert config._env_flag("WEB_DASHBOARD_ENABLED", False) is False
+            assert config.env_flag("WEB_DASHBOARD_ENABLED", False) is False
 
     def test_empty_string_is_false(self):
         assert self._flag("") is False
@@ -31,7 +31,7 @@ class EnvFlagTests(TestCase):
 
     def test_default_is_respected(self):
         with patch.dict(os.environ, {}, clear=True):
-            assert config._env_flag("WEB_DASHBOARD_ENABLED", True) is True
+            assert config.env_flag("WEB_DASHBOARD_ENABLED", True) is True
 
 
 class DefaultWebEnabledTests(TestCase):
