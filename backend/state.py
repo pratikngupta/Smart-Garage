@@ -50,6 +50,10 @@ class DashboardState:
         self.lock = threading.Lock()
         calib = load_calibration()
         self.status_disabled = bool(calib.get("status_disabled", False))
+        # Deadbands from calibration, used to derive is_closed/is_open when a
+        # detection does not carry them (same defaults as detector.py).
+        self.closed_deadband_percent = calib.get("closed_deadband_percent", 3)
+        self.open_deadband_percent = calib.get("open_deadband_percent", 95)
         self.status = "DISABLED" if self.status_disabled else "CLOSED"
         self.open_percent = 0
         self.is_closed = True
@@ -213,9 +217,14 @@ class DashboardState:
                     self.status = motion.upper()
                 else:
                     self.status = detection.get("status", self.status)
-                self.open_percent = int(detection.get("open_percent", self.open_percent))
-                self.is_closed = bool(detection.get("is_closed", self.open_percent <= 3))
-                self.is_open = bool(detection.get("is_open", self.open_percent >= 95))
+                detected_pct = detection.get("open_percent")
+                if detected_pct is not None:
+                    self.open_percent = int(detected_pct)
+                # else: invalid detection — hold the last seen position.
+                # status "UNKNOWN" (passed through above) marks the held
+                # value as stale; the system never invents a position.
+                self.is_closed = bool(detection.get("is_closed", self.open_percent <= self.closed_deadband_percent))
+                self.is_open = bool(detection.get("is_open", self.open_percent >= self.open_deadband_percent))
                 self.motion = motion
 
             if poll_interval is not None:

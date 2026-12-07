@@ -422,6 +422,13 @@ class HomeAssistantMQTTBridge:
                 )
 
                 pct = res["open_percent"]
+                if pct is None:
+                    # Invalid detection (miss or plausibility rejection):
+                    # hold the last seen position so None never reaches the
+                    # hysteresis arithmetic below or the MQTT payloads.
+                    # Staleness is carried by res (valid=False,
+                    # status="UNKNOWN", tag_detected) into the attributes.
+                    pct = self.last_pct if self.last_pct is not None else self.current_pct
                 conf = res["confidence"] * 100
                 inf_ms = res["inference_ms"]
                 self.current_pct = pct

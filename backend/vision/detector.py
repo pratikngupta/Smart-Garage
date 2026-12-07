@@ -305,7 +305,11 @@ def check_plausibility(
 
     y_closed = float(_key("y_closed"))
     y_open = float(_key("y_open"))
-    if y_closed == y_open:
+    if y_closed <= y_open:
+        # Degenerate *or inverted* calibration: travel and margin would go
+        # negative and the band would be empty, so every detection would be
+        # rejected as out_of_travel — a config error misreported as a camera
+        # problem.
         return False, "degenerate_calibration"
 
     travel = (y_closed - y_open) * scale_y
@@ -337,7 +341,9 @@ def detect_garage_status(
 ) -> Dict[str, Any]:
     """
     Detects whether the garage door is CLOSED, OPEN, or PARTIALLY OPEN,
-    and calculates the percentage (0% - 100%) it is open.
+    and calculates the percentage (0% - 100%) it is open. When the marker
+    cannot be seen or the detection fails plausibility checks, no position
+    is reported: open_percent is None and status is "UNKNOWN".
 
     Args:
         image_input: File path, bytes, or numpy cv2 image.
@@ -346,20 +352,28 @@ def detect_garage_status(
 
     Returns:
         Dict with keys:
-            - status: "CLOSED", "PARTIALLY_OPEN", or "OPEN"
-            - open_percent: int (0 to 100)
+            - status: "CLOSED", "PARTIALLY_OPEN", "OPEN", or "UNKNOWN"
+              (UNKNOWN whenever valid is False)
+            - open_percent: Optional[int] (0 to 100), or None when
+              valid=False — the system never invents a position it did
+              not see
             - is_closed: bool
             - is_open: bool
             - confidence: float
             - inference_ms: float
             - tag_detected: bool
-            - valid: bool — a plausible detection occurred (False on a miss or
-              a plausibility rejection)
+            - valid: bool — a plausible detection occurred (False on a miss
+              or a plausibility rejection)
             - rejection_reason: str or None — why the detection was rejected
             - datum_y: int or None — the marker's vertical centre in pixels
+            - tracking_mode: "ARUCO" or "NONE"
             - y_pos: int or None
             - marker_box: (x, y, w, h) or None
             - annotated_path: str or None
+            - lowlight: bool
+            - y_closed: int — calibrated closed position, scaled to this frame
+            - y_open: int — calibrated open position, scaled to this frame
+            - tag_panel: str
     """
     # 1. Load Image
     if isinstance(image_input, (str, Path)):
@@ -439,37 +453,43 @@ def detect_garage_status(
     valid = False
     rejection_reason: Optional[str] = None
     datum_y: Optional[int] = None
+    open_percent: Optional[int]
 
     if tag_detected and detected_y is not None:
         datum_y = int(detected_y)
         valid, rejection_reason = check_plausibility(
             {"datum_y": datum_y, "box": marker_box}, calib, scale_x, scale_y
         )
+
+    if not valid:
+        # The system never invents a position it did not see: a miss or a
+        # plausibility rejection yields no position at all.
+        open_percent = None
+        status = "UNKNOWN"
+        is_closed = False
+        is_open = False
+    else:
         lift_distance = y_closed - detected_y
         raw_pct = (lift_distance / travel_px) * 100.0
         open_percent = int(round(np.clip(raw_pct, 0.0, 100.0)))
-    else:
-        # Tag is not detected in the corridor -> Door is lifted and open
-        open_percent = 100
-        detected_y = None
 
-    # Categorize status with deadbands
-    closed_db = calib.get("closed_deadband_percent", 3)
-    open_db = calib.get("open_deadband_percent", 95)
-    if open_percent <= closed_db:
-        status = "CLOSED"
-        open_percent = 0
-        is_closed = True
-        is_open = False
-    elif open_percent >= open_db:
-        status = "OPEN"
-        open_percent = 100
-        is_closed = False
-        is_open = True
-    else:
-        status = "PARTIALLY_OPEN"
-        is_closed = False
-        is_open = False
+        # Categorize status with deadbands
+        closed_db = calib.get("closed_deadband_percent", 3)
+        open_db = calib.get("open_deadband_percent", 95)
+        if open_percent <= closed_db:
+            status = "CLOSED"
+            open_percent = 0
+            is_closed = True
+            is_open = False
+        elif open_percent >= open_db:
+            status = "OPEN"
+            open_percent = 100
+            is_closed = False
+            is_open = True
+        else:
+            status = "PARTIALLY_OPEN"
+            is_closed = False
+            is_open = False
 
     # 6. Annotation / Visualization
     annotated_saved_path = None
@@ -489,6 +509,9 @@ def detect_garage_status(
         elif status == "OPEN":
             theme_color = (60, 70, 240)     # Bright Coral/Red
             status_text = "DOOR OPEN"
+        elif status == "UNKNOWN":
+            theme_color = (130, 130, 130)   # Grey — no position to show
+            status_text = "DOOR UNKNOWN"
         else:
             theme_color = (0, 190, 255)     # Amber / Yellow
             status_text = f"DOOR {open_percent}%"
@@ -513,8 +536,11 @@ def detect_garage_status(
             )
 
         # 5b. Draw horizontal door position line across the door width
-        curr_y = detected_y if detected_y is not None else int(y_closed - (open_percent / 100.0) * travel_px)
-        cv2.line(annotated_img, (door_left, curr_y), (door_right, curr_y), theme_color, 2, cv2.LINE_AA)
+        curr_y = detected_y
+        if curr_y is None and open_percent is not None:
+            curr_y = int(y_closed - (open_percent / 100.0) * travel_px)
+        if curr_y is not None:
+            cv2.line(annotated_img, (door_left, curr_y), (door_right, curr_y), theme_color, 2, cv2.LINE_AA)
 
         # 6a. Draw detected ArUco marker
         if aruco_corners is not None:
@@ -540,7 +566,10 @@ def detect_garage_status(
         cv2.rectangle(annotated_img, (card_x, card_y), (card_x + card_w, card_y + card_h), theme_color, 2)
 
         # Status & percentage title
-        display_status = f"{status_text} ({open_percent}%)"
+        if open_percent is None:
+            display_status = status_text
+        else:
+            display_status = f"{status_text} ({open_percent}%)"
         cv2.putText(
             annotated_img,
             display_status,
@@ -553,10 +582,12 @@ def detect_garage_status(
         )
 
         # Confidence & inference time text
-        if tracking_mode == "ARUCO":
+        if tracking_mode == "ARUCO" and valid:
             conf_str = "ArUco: 100%"
+        elif tracking_mode == "ARUCO":
+            conf_str = "Tag rejected"
         else:
-            conf_str = "Lifted"
+            conf_str = "No tag"
         card_subtext = f"{conf_str} | {inference_ms:.0f}ms"
         cv2.putText(
             annotated_img,
@@ -573,13 +604,14 @@ def detect_garage_status(
         bar_x, bar_y = card_x + 15, card_y + 55
         bar_w, bar_h = card_w - 30, 24
         cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (40, 45, 58), -1)
-        fill_w = int(bar_w * (open_percent / 100.0))
-        if fill_w > 0:
-            cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), theme_color, -1)
+        if open_percent is not None:
+            fill_w = int(bar_w * (open_percent / 100.0))
+            if fill_w > 0:
+                cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), theme_color, -1)
         cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (160, 165, 180), 1)
 
         # Progress bar centered text
-        bar_pct_text = f"{open_percent}% OPEN"
+        bar_pct_text = f"{open_percent}% OPEN" if open_percent is not None else "NO POSITION"
         cv2.putText(
             annotated_img,
             bar_pct_text,
@@ -756,7 +788,11 @@ def track_garage_door(
             pct = res["open_percent"]
             status = res["status"]
 
-            if last_pct is None:
+            if pct is None:
+                # No position this frame: hold the last known position for
+                # the bar readout; the status column shows UNKNOWN.
+                motion = "◌ NO POSITION"
+            elif last_pct is None:
                 motion = "INITIAL"
             elif pct > last_pct + 1:
                 motion = "▲ OPENING"
@@ -765,14 +801,17 @@ def track_garage_door(
             else:
                 motion = "● IDLE"
 
-            last_pct = pct
+            if pct is not None:
+                last_pct = pct
 
             bar_len = 25
-            filled_len = int(bar_len * (pct / 100.0))
+            shown_pct = last_pct if last_pct is not None else 0
+            filled_len = int(bar_len * (shown_pct / 100.0))
             bar = "#" * filled_len + "-" * (bar_len - filled_len)
+            pct_label = f"{last_pct:>3}%" if last_pct is not None else " ???%"
 
             print(
-                f"[{t_now}] {motion:<10} | [{bar}] {pct:>3}% | Status: {status:<14} | Conf: {res['confidence']*100:.0f}% | Inf: {res['inference_ms']}ms"
+                f"[{t_now}] {motion:<10} | [{bar}] {pct_label} | Status: {status:<14} | Conf: {res['confidence']*100:.0f}% | Inf: {res['inference_ms']}ms"
             )
 
             if on_update:
@@ -899,12 +938,13 @@ def main():
     conf = result["confidence"] * 100
 
     bar_len = 25
-    filled_len = int(bar_len * (pct / 100.0))
+    filled_len = int(bar_len * (pct / 100.0)) if pct is not None else 0
     bar = "=" * filled_len + " " * (bar_len - filled_len)
+    pct_label = f"{pct}%" if pct is not None else "NO POSITION"
 
     print("=" * 45)
     print(f"  GARAGE DOOR STATUS : {status}")
-    print(f"  OPEN PERCENTAGE    : {pct}% [{bar}]")
+    print(f"  OPEN PERCENTAGE    : {pct_label} [{bar}]")
     print(f"  Confidence         : {conf:.1f}%")
     print(f"  Inference Time     : {result['inference_ms']} ms")
     if result["annotated_path"]:

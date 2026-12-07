@@ -167,9 +167,10 @@ def main():
             pct = res["open_percent"]
             conf = res["confidence"] * 100
             inf_ms = res["inference_ms"]
+            pct_text = f"{pct}%" if pct is not None else "NO POSITION (tag not seen)"
             print("=" * 40)
             print(f"  GARAGE DOOR STATUS : {status}")
-            print(f"  OPEN PERCENTAGE    : {pct}%")
+            print(f"  OPEN PERCENTAGE    : {pct_text}")
             print(f"  Confidence         : {conf:.1f}%")
             print(f"  Inference Time     : {inf_ms} ms")
             if res["annotated_path"]:

@@ -22,6 +22,21 @@ def detection(datum_y=300, box=(900, 270, 120, 60)):
     return {"datum_y": datum_y, "box": box}
 
 
+def frame_with_marker(top_y, left_x=900, size=200):
+    """White 2304x1296 frame (the calibration reference resolution) with
+    ArUco marker #0 pasted at (top_y, left_x)."""
+    import cv2
+
+    marker = cv2.aruco.generateImageMarker(
+        cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), 0, size
+    )
+    frame = np.full((1296, 2304, 3), 255, np.uint8)
+    frame[top_y : top_y + size, left_x : left_x + size] = cv2.cvtColor(
+        marker, cv2.COLOR_GRAY2BGR
+    )
+    return frame
+
+
 class CheckPlausibilityTests(unittest.TestCase):
     def test_detection_within_travel_is_valid(self):
         # travel = 453-180 = 273; margin = 0.15*273 = 40.95 -> valid band [139.05, 493.95]
@@ -68,6 +83,15 @@ class CheckPlausibilityTests(unittest.TestCase):
         assert ok is False
         assert reason == "degenerate_calibration"
 
+    def test_inverted_calibration_is_rejected(self):
+        # y_open recorded *above* y_closed: travel and margin go negative and
+        # the band is empty, so every detection would be rejected as
+        # out_of_travel — a config error misreported as a camera problem.
+        calib = dict(CALIB, y_closed=180, y_open=453)
+        ok, reason = check_plausibility(detection(datum_y=300), calib, 1.0, 1.0)
+        assert ok is False
+        assert reason == "degenerate_calibration"
+
 
 class ArucoDatumTests(unittest.TestCase):
     def test_aruco_branch_reports_centre_y_datum(self):
@@ -103,6 +127,43 @@ class ArucoDatumTests(unittest.TestCase):
         assert result["datum_y"] != box[1]
 
 
+class DetectGarageStatusTests(unittest.TestCase):
+    def test_invalid_detection_has_no_position(self):
+        """A miss must yield open_percent=None — never the old fabricated
+        100% 'door is open'."""
+        from backend.vision import detector
+
+        frame = np.full((1296, 2304, 3), 255, np.uint8)  # blank: no marker
+        with mock.patch.object(
+            detector, "load_calibration", return_value=dict(CALIB)
+        ):
+            result = detector.detect_garage_status(frame)
+
+        assert result["valid"] is False
+        assert result["open_percent"] is None
+        assert result["status"] == "UNKNOWN"
+        assert result["is_closed"] is False
+        assert result["is_open"] is False
+
+    def test_rejected_detection_reports_out_of_travel(self):
+        """End-to-end rejection wiring: a marker below the calibrated travel
+        band is rejected, and a rejected detection carries no position."""
+        from backend.vision import detector
+
+        # CALIB: y_closed=453, margin=0.15*273=40.95 -> valid band ends at
+        # 493.95. A marker centred near y=550 sits below the band.
+        frame = frame_with_marker(top_y=450)
+        with mock.patch.object(
+            detector, "load_calibration", return_value=dict(CALIB)
+        ):
+            result = detector.detect_garage_status(frame)
+
+        assert result["tag_detected"] is True
+        assert result["valid"] is False
+        assert result["rejection_reason"] == "out_of_travel"
+        assert result["open_percent"] is None
+
+
 class DeadTemplatePathTests(unittest.TestCase):
     def test_dead_template_path_is_gone(self):
         """The unreachable template matcher must be fully deleted."""
@@ -123,11 +184,16 @@ class DeadTemplatePathTests(unittest.TestCase):
 
         from backend.vision import detector
 
-        snapshot = Path("snapshots/ha_live.jpg")
-        if not snapshot.exists():
-            self.skipTest("snapshots/ha_live.jpg not present")
-
-        result = detector.detect_garage_status(str(snapshot))
+        # Anchor to the repo root so the check runs from any cwd, and fall
+        # back to a synthetic frame on fresh clones (snapshots/ is untracked)
+        # so the contract never silently skips.
+        snapshot = Path(__file__).resolve().parents[1] / "snapshots" / "ha_live.jpg"
+        if snapshot.exists():
+            result = detector.detect_garage_status(str(snapshot))
+        else:
+            result = detector.detect_garage_status(
+                np.full((1296, 2304, 3), 255, np.uint8)
+            )
 
         expected_keys = {
             "status",

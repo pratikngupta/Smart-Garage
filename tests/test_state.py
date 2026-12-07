@@ -49,6 +49,43 @@ class StateModuleTests(TestCase):
         assert d["status"] == "OPENING" and d["open_percent"] == 42
         assert st.get_latest_jpeg() == b"\xff\xd8x"
 
+    def test_dashboard_state_survives_none_position(self):
+        """Regression guard for state.py:216 — an invalid detection carries
+        open_percent=None, and int(None) must not raise; the previous
+        position is held instead."""
+        with patch.dict(os.environ, {"POLL_INTERVAL_IDLE": "3.0", "POLL_INTERVAL_MOVING": "0.8"}):
+            st = state.DashboardState()
+        st.update(
+            {
+                "status": "OPENING",
+                "open_percent": 42,
+                "confidence": 0.9,
+                "inference_ms": 12.0,
+                "tag_detected": True,
+                "y_pos": 500,
+                "tag_panel": "middle",
+            },
+            motion="opening",
+        )
+        st.update(
+            {
+                "valid": False,
+                "status": "UNKNOWN",
+                "open_percent": None,
+                "is_closed": False,
+                "is_open": False,
+                "confidence": 0.0,
+                "inference_ms": 12.0,
+                "tag_detected": False,
+                "y_pos": None,
+                "tag_panel": "middle",
+            },
+            motion="stationary",
+        )
+        d = st.get_status_dict()
+        assert d["open_percent"] == 42  # held, not None
+        assert d["status"] == "UNKNOWN"
+
     def test_set_status_disabled_locks_state(self):
         st = state.DashboardState()
         st.set_status_disabled(True)

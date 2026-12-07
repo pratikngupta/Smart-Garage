@@ -96,7 +96,8 @@ def show_status(image_path: Optional[str] = None, webhook_url: str = DEFAULT_WEB
         print("   ✗ Marker Not Found in frame (Door may be open or tag is obstructed)")
 
     print(f"   Door Status     : {res['status']}")
-    print(f"   Open Percentage : {res['open_percent']}%")
+    calib_pct = res["open_percent"]
+    print(f"   Open Percentage : {str(calib_pct) + '%' if calib_pct is not None else 'NO POSITION (tag not seen)'}")
     print(f"   Confidence      : {res['confidence']*100:.1f}%")
     print(f"   Inference Time  : {res['inference_ms']} ms")
     print(f"   Annotated Image : snapshots/calibration_status.jpg")

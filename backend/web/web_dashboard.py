@@ -353,7 +353,12 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
             )
             pct = res["open_percent"]
             motion = "stationary"
-            if last_pct is not None:
+            if pct is None:
+                # Invalid detection: hold the last known position instead of
+                # comparing against a fabricated one. Staleness is carried by
+                # res (valid=False, status="UNKNOWN") into GLOBAL_STATE.
+                pct = last_pct
+            if pct is not None and last_pct is not None:
                 if pct > last_pct + 1:
                     motion = "opening"
                 elif pct < last_pct - 1:
