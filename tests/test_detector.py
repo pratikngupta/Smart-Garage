@@ -164,6 +164,66 @@ class DetectGarageStatusTests(unittest.TestCase):
         assert result["open_percent"] is None
 
 
+class DetectionSmootherHoldTests(unittest.TestCase):
+    """The smoother's grace-window hold must only ever hold valid detections.
+
+    A rejected detection (marker seen but out of travel: tag_detected=True,
+    valid=False, open_percent=None) must not poison ``_last_good`` with a
+    None position, or every subsequent genuine miss inside the grace window
+    holds None instead of the last real position.
+    """
+
+    def test_rejected_detection_does_not_poison_hold_buffer(self):
+        from backend.vision import detector
+
+        valid = {
+            "tag_detected": True,
+            "valid": True,
+            "rejection_reason": None,
+            "open_percent": 42,
+            "inference_ms": 1.0,
+            "lowlight": False,
+            "annotated_path": None,
+        }
+        rejected = {
+            "tag_detected": True,
+            "valid": False,
+            "rejection_reason": "out_of_travel",
+            "open_percent": None,
+            "inference_ms": 1.0,
+            "lowlight": False,
+            "annotated_path": None,
+        }
+        miss = {
+            "tag_detected": False,
+            "valid": False,
+            "rejection_reason": None,
+            "open_percent": None,
+            "inference_ms": 1.0,
+            "lowlight": False,
+            "annotated_path": None,
+        }
+
+        smoother = detector.DetectionSmoother(miss_threshold=4)
+        with mock.patch.object(
+            detector, "detect_garage_status", side_effect=[valid, rejected, miss]
+        ):
+            first = smoother.run("frame")
+            second = smoother.run("frame")
+            held = smoother.run("frame")
+
+        assert first["open_percent"] == 42
+        assert first["smoothed"] is False
+        # The rejected frame routes into the miss path: it holds the last
+        # valid position rather than passing its own None through.
+        assert second["open_percent"] == 42
+        assert second["smoothed"] is True
+        # A genuine miss inside the grace window still holds the last real
+        # position — the regression this test guards.
+        assert held["open_percent"] == 42
+        assert held["smoothed"] is True
+
+
 class DeadTemplatePathTests(unittest.TestCase):
     def test_dead_template_path_is_gone(self):
         """The unreachable template matcher must be fully deleted."""

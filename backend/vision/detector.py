@@ -690,7 +690,10 @@ class DetectionSmoother:
             output_annotated_path=output_annotated_path,
         )
 
-        tag_found = raw.get("tag_detected", False)
+        # Key the hold on validity, not tag-seen: a rejected detection
+        # (tag_detected=True, valid=False, open_percent=None) must route into
+        # the miss path so _last_good can only ever hold a valid position.
+        tag_found = raw.get("valid", False)
 
         if tag_found:
             # Good detection — reset miss counter and update last-known state

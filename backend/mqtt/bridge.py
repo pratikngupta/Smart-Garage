@@ -426,8 +426,9 @@ class HomeAssistantMQTTBridge:
                     # Invalid detection (miss or plausibility rejection):
                     # hold the last seen position so None never reaches the
                     # hysteresis arithmetic below or the MQTT payloads.
-                    # Staleness is carried by res (valid=False,
-                    # status="UNKNOWN", tag_detected) into the attributes.
+                    # Staleness is signalled in the attributes published
+                    # below via "valid" and "status" (tag_detected alone is
+                    # not enough: it stays True for a rejected detection).
                     pct = self.last_pct if self.last_pct is not None else self.current_pct
                 conf = res["confidence"] * 100
                 inf_ms = res["inference_ms"]
@@ -558,6 +559,8 @@ class HomeAssistantMQTTBridge:
                     "confidence": round(conf, 1),
                     "inference_ms": inf_ms,
                     "tag_detected": res["tag_detected"],
+                    "valid": res.get("valid", True),
+                    "status": res.get("status"),
                     "y_position": res["y_pos"],
                     "status_disabled": GLOBAL_STATE.status_disabled,
                     "polling_interval_sec": round(sleep_time, 2),
