@@ -176,10 +176,14 @@ class DoorStateMachine:
                 self._confirmed = False
             reason = "motion_observed"
 
-        # Command corroboration: a valid frame showing movement beyond the
-        # motion deadband corroborates an open, unconfirmed command window.
+        # Command corroboration: a valid mid-travel frame showing movement
+        # beyond the motion deadband corroborates an open, unconfirmed
+        # command window. The mid-travel requirement keeps a sub-deadband
+        # wobble near a terminal from confirming the move and suppressing
+        # the fault.
         if (
-            self._commanded_at is not None
+            mid_travel
+            and self._commanded_at is not None
             and not self._command_confirmed
             and self._last_valid_pct is not None
             and abs(pct - self._last_valid_pct)
@@ -304,6 +308,14 @@ class DoorStateMachine:
         self._miss_count += 1
         self._closed_run = 0
         self._open_run = 0
+
+        if self._state == "FAULT":
+            # FAULT persists across misses: only a new command or a
+            # confirmed terminal clears it, so the ladder must not drop it
+            # to UNKNOWN while leaving the fault flag populated.
+            self._stale = True
+            self._degraded = False
+            return self._snapshot("miss_fault_hold")
 
         if self._miss_count < self._config.miss_hold_frames and (
             self._state != "UNKNOWN"

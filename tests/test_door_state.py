@@ -280,6 +280,26 @@ class CommandHandlingTests(TestCase):
         assert state.state == "FAULT"
         assert state.fault == "commanded_move_not_observed"
 
+    def test_fault_persists_across_misses(self):
+        # FAULT has no exit in the miss ladder: misses past the hold window
+        # must not drop it to UNKNOWN while leaving the fault flag populated.
+        self.directed_open()
+        self.drive_to_fault()
+        state = self.feed_misses(5)
+        assert state.state == "FAULT"
+        assert state.fault == "commanded_move_not_observed"
+
+    def test_sub_deadband_wobble_does_not_corroborate(self):
+        # A frame still inside the closed deadband is not mid-travel even
+        # when the delta exceeds motion_deadband_percent: a wobble must not
+        # confirm the commanded move and suppress the fault.
+        self.directed_open()
+        state = self.feed(pct=2.9)
+        assert state.confirmed is False
+        state = self.drive_to_fault()
+        assert state.state == "FAULT"
+        assert state.fault == "commanded_move_not_observed"
+
     def test_trigger_infers_direction_from_believed_state(self):
         self.confirm_closed()
         state = self.feed(command=Command("trigger", None, self.now), pct=0)
