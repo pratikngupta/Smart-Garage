@@ -4,7 +4,7 @@ Pure Python by constraint: no cv2, no numpy, no MQTT imports, so the
 machine can be tested exhaustively without images or a broker.
 
 This is Task 1 of the robust-door-state plan: configuration and terminal
-confirmation only. Miss handling (Task 2), command/intent fusion (Task 3)
+confirmation. Miss handling landed as Task 2; command/intent fusion (Task 3)
 and stall/health reporting (Task 4) land in this module as marked stubs.
 """
 
@@ -102,6 +102,8 @@ class DoorStateMachine:
         self._closed_run = 0
         self._open_run = 0
         self._miss_count = 0
+        self._stale = False
+        self._degraded = False
         self._last_valid_pct: float | None = None
         self._last_confirmed_at: float | None = None
 
@@ -111,23 +113,19 @@ class DoorStateMachine:
         command: Command | None = None,
     ) -> DoorState:
         # Task 3 (intent fusion) consumes ``command`` here: directed commands
-        # and toggle notifications open a travel window. Task 1 ignores it.
-
+        # and toggle notifications open a travel window. While such a window
+        # is open, misses hold the moving state up to travel_timeout_sec
+        # instead of running the hold/degrade ladder below.
         if (
             not observation.valid
             or not observation.camera_ok
             or observation.position_pct is None
         ):
-            # Task 2 (miss handling) owns recovery: hold the current state
-            # while miss_count < miss_hold_frames, then degrade or fall back
-            # to UNKNOWN. Task 1 only counts the miss and breaks any
-            # in-progress confirmation run.
-            self._miss_count += 1
-            self._closed_run = 0
-            self._open_run = 0
-            return self._snapshot("miss")
+            return self._handle_miss()
 
         self._miss_count = 0
+        self._stale = False
+        self._degraded = False
         pct = observation.position_pct
 
         # Terminal confirmation runs. Deadband comparisons are inclusive: a
@@ -186,6 +184,38 @@ class DoorStateMachine:
         self._last_valid_pct = pct
         return self._snapshot(reason)
 
+    def _handle_miss(self) -> DoorState:
+        """Hold, then degrade, then fall back to UNKNOWN across misses.
+
+        Kept as its own method so Task 3 can gate it: while a commanded
+        travel window is open, the caller holds the moving state instead of
+        calling this. A miss never fabricates a position — held and degraded
+        output carries the last seen position, or None if there never was one.
+        """
+        self._miss_count += 1
+        self._closed_run = 0
+        self._open_run = 0
+
+        if self._miss_count < self._config.miss_hold_frames and (
+            self._state != "UNKNOWN"
+        ):
+            # Hold: keep reporting the last state, flagged stale.
+            self._stale = True
+            self._degraded = False
+            return self._snapshot("miss_hold")
+
+        if self._confirmed:
+            # Beyond the hold window: a previously confirmed terminal state
+            # is kept but flagged degraded rather than dropped to UNKNOWN.
+            self._stale = False
+            self._degraded = True
+            return self._snapshot("miss_degraded")
+
+        self._state = "UNKNOWN"
+        self._stale = False
+        self._degraded = False
+        return self._snapshot("miss_unknown")
+
     def _snapshot(self, reason: str) -> DoorState:
         motion = {"OPENING": "opening", "CLOSING": "closing"}.get(
             self._state, "still"
@@ -200,8 +230,8 @@ class DoorStateMachine:
             ),
             motion=motion,
             confirmed=self._confirmed,
-            stale=False,  # Task 2 marks stale while holding across misses.
-            degraded=False,  # Task 4 marks degraded on low detection rate.
+            stale=self._stale,
+            degraded=self._degraded,
             fault=None,  # Task 3 raises faults for unobserved commands.
             last_confirmed_at=self._last_confirmed_at,
             detection_rate=1.0,  # Task 4 computes the rolling detection rate.

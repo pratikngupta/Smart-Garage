@@ -125,3 +125,63 @@ class MotionEntryTests(TestCase):
         state = self.feed(pct=2.9)
         assert state.state != "OPENING"
         assert state.ha_state != "opening"
+
+
+class MissHandlingTests(TestCase):
+    def setUp(self):
+        self.machine = DoorStateMachine(DoorStateConfig())
+        self.now = 0.0
+
+    def feed(self, **kwargs):
+        state = self.machine.update(obs(now=self.now, **kwargs))
+        self.now += 1.0
+        return state
+
+    def confirm_closed(self):
+        for _ in range(3):
+            self.feed(pct=0)
+
+    def feed_misses(self, count):
+        """Feed ``count`` invalid observations; return the last DoorState."""
+        state = self.feed(valid=False, pct=None)
+        for _ in range(count - 1):
+            state = self.feed(valid=False, pct=None)
+        return state
+
+    def test_miss_holds_last_state_as_stale(self):
+        self.confirm_closed()
+        state = self.feed(valid=False, pct=None)
+        assert state.state == "CLOSED"
+        assert state.stale is True
+        assert state.confirmed is True
+
+    def test_miss_beyond_hold_degrades_but_keeps_state(self):
+        self.confirm_closed()
+        state = self.feed_misses(4)  # miss_hold_frames default is 4
+        assert state.state == "CLOSED"
+        assert state.degraded is True
+        assert state.ha_state == "closed"
+
+    def test_miss_without_confirmed_state_goes_unknown(self):
+        state = self.feed_misses(4)
+        assert state.state == "UNKNOWN"
+        assert state.ha_state is None
+        assert state.position_pct is None
+
+    def test_valid_frame_clears_stale_and_degraded(self):
+        self.confirm_closed()
+        self.feed_misses(4)
+        state = self.feed(pct=0)
+        assert state.stale is False
+        assert state.degraded is False
+
+    def test_miss_never_produces_a_position(self):
+        # The machine must never fabricate a position it did not see: the
+        # last seen value is 0 here, so held/degraded output stays 0, not 100.
+        self.confirm_closed()
+        state = self.feed(valid=False, pct=None)  # held, stale
+        assert state.position_pct == 0
+        assert state.position_pct != 100
+        state = self.feed_misses(3)  # degraded
+        assert state.position_pct == 0
+        assert state.position_pct != 100
