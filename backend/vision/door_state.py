@@ -143,18 +143,28 @@ class DoorStateMachine:
             self._closed_run = 0
             self._open_run = 0
 
-        # Mid-travel entry: a single frame beyond the motion deadband,
-        # observed from a confirmed terminal, enters OPENING/CLOSING. From
-        # UNKNOWN there is no confirmed position to move from, so a lone
-        # mid-travel frame cannot assert motion (Task 1's boundary tests
-        # pin this).
+        # Mid-travel entry: a single frame shows movement beyond the motion
+        # deadband. Requires (1) a previous valid position as baseline,
+        # (2) the new position outside both terminal deadbands — a frame
+        # still inside closed_deadband_percent is not mid-travel even if the
+        # delta exceeds motion_deadband_percent — and (3) the delta itself.
+        # There is no confirmed-terminal precondition: a bridge restart with
+        # the door mid-travel must report motion, not stay UNKNOWN.
         reason = "awaiting_confirmation"
-        if self._state in ("CLOSED", "OPEN") and self._last_valid_pct is not None:
-            delta = pct - self._last_valid_pct
-            if abs(delta) > self._config.motion_deadband_percent:
-                self._state = "OPENING" if delta > 0 else "CLOSING"
-                self._confirmed = False
-                reason = "motion_observed"
+        mid_travel = (
+            self._config.closed_deadband_percent
+            < pct
+            < self._config.open_deadband_percent
+        )
+        if (
+            mid_travel
+            and self._last_valid_pct is not None
+            and abs(pct - self._last_valid_pct)
+            > self._config.motion_deadband_percent
+        ):
+            self._state = "OPENING" if pct > self._last_valid_pct else "CLOSING"
+            self._confirmed = False
+            reason = "motion_observed"
 
         # Task 4 (stall detection) inspects movement continuity here: a
         # moving state whose position barely changes for stall_frames

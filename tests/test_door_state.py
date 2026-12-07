@@ -61,18 +61,6 @@ class TerminalConfirmationTests(TestCase):
         assert state.state != "CLOSED"
         assert state.confirmed is False
 
-    def test_mid_travel_frame_does_not_confirm(self):
-        self.feed(pct=0)
-        self.feed(pct=0)
-        state = self.feed(pct=50)
-        assert state.state == "UNKNOWN"
-
-        # The mid-travel frame reset the closed-frame counter: two more
-        # closed frames are not enough to confirm.
-        self.feed(pct=0)
-        state = self.feed(pct=0)
-        assert state.state == "UNKNOWN"
-
     def test_invalid_frame_breaks_confirmation(self):
         self.feed(pct=0)
         self.feed(pct=0)
@@ -80,3 +68,60 @@ class TerminalConfirmationTests(TestCase):
         state = self.feed(pct=0)
         assert state.state != "CLOSED"
         assert state.confirmed is False
+
+    def test_mid_travel_frame_resets_closed_run(self):
+        self.feed(pct=0)
+        self.feed(pct=0)
+        state = self.feed(pct=50)
+        # A mid-travel frame beyond the motion deadband enters OPENING on
+        # its own; the spec has no confirmed-terminal precondition.
+        assert state.state == "OPENING"
+
+        # The mid-travel frame reset the closed-frame counter: two further
+        # closed frames are not enough to confirm.
+        self.feed(pct=0)
+        state = self.feed(pct=0)
+        assert state.state != "CLOSED"
+        assert state.confirmed is False
+
+
+class MotionEntryTests(TestCase):
+    def setUp(self):
+        self.machine = DoorStateMachine(DoorStateConfig())
+        self.now = 0.0
+
+    def feed(self, **kwargs):
+        state = self.machine.update(obs(now=self.now, **kwargs))
+        self.now += 1.0
+        return state
+
+    def test_motion_from_confirmed_closed_enters_opening(self):
+        self.feed(pct=0)
+        self.feed(pct=0)
+        self.feed(pct=0)  # CLOSED confirmed
+        state = self.feed(pct=50)
+        assert state.state == "OPENING"
+        assert state.ha_state == "opening"
+        assert state.confirmed is False
+
+    def test_motion_from_confirmed_open_enters_closing(self):
+        self.feed(pct=0)
+        self.feed(pct=0)
+        self.feed(pct=0)
+        self.feed(pct=100)
+        self.feed(pct=100)  # OPEN confirmed
+        state = self.feed(pct=50)
+        assert state.state == "CLOSING"
+        assert state.ha_state == "closing"
+        assert state.confirmed is False
+
+    def test_frame_inside_closed_deadband_does_not_enter_opening(self):
+        # Flap guard: from a confirmed CLOSED at pct=0, a frame at 2.9 is
+        # still inside closed_deadband_percent=3.0, so it is not mid-travel
+        # even though the delta exceeds motion_deadband_percent.
+        self.feed(pct=0)
+        self.feed(pct=0)
+        self.feed(pct=0)  # CLOSED confirmed
+        state = self.feed(pct=2.9)
+        assert state.state != "OPENING"
+        assert state.ha_state != "opening"
