@@ -2,6 +2,9 @@
 """
 Garage Door Status & Height Tracker
 
+ArUco marker #0 (DICT_4X4_50) is the sole geometric detector: door state is
+derived entirely from the marker's vertical centre position.
+
 Analyzes garage camera snapshots to determine:
 1. Whether the door is CLOSED, OPEN, or PARTIALLY OPEN.
 2. The exact percentage (0% to 100%) the garage door is open as it moves up.
@@ -22,8 +25,6 @@ import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-# Path to the reference CLOSED tag template
-DEFAULT_TEMPLATE_PATH = PROJECT_ROOT / "templates" / "closed_tag.png"
 DEFAULT_CALIBRATION_PATH = PROJECT_ROOT / "calibration.json"
 
 # Default calibration configuration for garage door vertical travel (based on 2304x1296 camera feed)
@@ -118,9 +119,6 @@ DOOR_FRAME_RIGHT = DEFAULT_CALIBRATION["door_frame_right"]
 DOOR_FRAME_HEADER = DEFAULT_CALIBRATION["door_frame_header"]
 DOOR_FRAME_FLOOR = DEFAULT_CALIBRATION["door_frame_floor"]
 
-# Match confidence threshold
-DEFAULT_THRESHOLD = 0.55
-
 # ArUco Fiducial Marker Configuration (DICT_4X4_50, Marker ID 0)
 ARUCO_DICT_ID = cv2.aruco.DICT_4X4_50 if hasattr(cv2, "aruco") else None
 ARUCO_TARGET_ID = 0
@@ -149,8 +147,6 @@ _ARUCO_DETECTOR_LOWLIGHT = cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS_LO
 # Shared CLAHE contrast normalizers — standard and aggressive (low-light / IR mode)
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 _CLAHE_LOWLIGHT = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(4, 4))
-_TEMPLATE_CACHE: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-_PRESCALED_BANK: Dict[Tuple[float, float], list] = {}
 
 # Low-light / IR detection threshold (mean pixel brightness 0-255)
 LOWLIGHT_BRIGHTNESS_THRESHOLD = 80
@@ -170,7 +166,7 @@ def is_lowlight_frame(gray: np.ndarray) -> bool:
 
 def preprocess_for_detection(img_color: np.ndarray) -> Tuple[np.ndarray, bool]:
     """
-    Applies lighting-adaptive preprocessing before ArUco / template detection.
+    Applies lighting-adaptive preprocessing before ArUco detection.
 
     For standard frames  : single CLAHE pass (original behaviour).
     For low-light/IR frames: gamma lift → aggressive CLAHE.
@@ -196,22 +192,6 @@ def preprocess_for_detection(img_color: np.ndarray) -> Tuple[np.ndarray, bool]:
     clahe_gray = _CLAHE_LOWLIGHT.apply(gamma_gray)
 
     return clahe_gray, True
-
-
-def verify_tag_color(img_color: np.ndarray, box: Tuple[int, int, int, int]) -> bool:
-    """
-    Verifies that the candidate box contains the characteristic green header bar of the CLOSED tag.
-    Guarantees zero false positives and zero false negatives during perspective tilt / mid-travel.
-    """
-    x, y, w, h = box
-    pad_y = max(2, int(h * 0.4))
-    roi = img_color[max(0, y - pad_y):min(img_color.shape[0], y + h), max(0, x):min(img_color.shape[1], x + w)]
-    if roi.size == 0:
-        return False
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (35, 30, 30), (85, 255, 255))
-    green_ratio = np.count_nonzero(mask) / mask.size
-    return green_ratio >= 0.035
 
 
 def find_aruco_marker(img: np.ndarray, target_id: int = ARUCO_TARGET_ID) -> Optional[Dict[str, Any]]:
@@ -298,60 +278,6 @@ def detect_aruco_marker(
     return None
 
 
-def get_cached_template(template_path: Union[str, Path]) -> Tuple[np.ndarray, np.ndarray]:
-    """Retrieves or loads and caches the template and its CLAHE-enhanced grayscale version."""
-    path_obj = Path(template_path).resolve()
-    key = str(path_obj)
-    if key not in _TEMPLATE_CACHE:
-        if not path_obj.exists():
-            raise FileNotFoundError(f"Template file not found: {path_obj}")
-        tpl_color = cv2.imread(key)
-        if tpl_color is None:
-            raise ValueError(f"Failed to read template image: {key}")
-        # Store both standard and low-light enhanced versions of the template
-        tpl_raw_gray = cv2.cvtColor(tpl_color, cv2.COLOR_BGR2GRAY)
-        tpl_gray = _CLAHE.apply(tpl_raw_gray)
-        _TEMPLATE_CACHE[key] = (tpl_color, tpl_gray)
-    return _TEMPLATE_CACHE[key]
-
-
-def get_prescaled_bank(scale_x: float, scale_y: float, primary_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH) -> list:
-    """Returns pre-computed scaled template representations to eliminate cv2.resize latency during inference."""
-    cache_key = (round(scale_x, 4), round(scale_y, 4))
-    if cache_key in _PRESCALED_BANK:
-        return _PRESCALED_BANK[cache_key]
-
-    # Gather distinct templates (day & dusk)
-    distinct_paths = []
-    primary = Path(primary_path).resolve()
-    templates_dir = primary.parent
-
-    # Prefer day and dusk templates
-    for name in ["tag_dusk.png", "tag_day.png"]:
-        p = templates_dir / name
-        if p.exists() and p not in distinct_paths:
-            distinct_paths.append(p)
-
-    if not distinct_paths and primary.exists():
-        distinct_paths.append(primary)
-
-    # Pre-scale for target resolution with multi-scale range
-    bank = []
-    scales = (1.00, 0.95, 1.05, 0.90, 1.10)
-    for p in distinct_paths:
-        _, t_gray = get_cached_template(p)
-        th, tw = t_gray.shape[:2]
-        s_dict = {}
-        for s in scales:
-            rw = int(tw * s * scale_x)
-            rh = int(th * s * scale_y)
-            s_dict[s] = cv2.resize(t_gray, (rw, rh), interpolation=cv2.INTER_AREA)
-        bank.append(((tw, th), s_dict))
-
-    _PRESCALED_BANK[cache_key] = bank
-    return bank
-
-
 def check_plausibility(
     detection: Dict[str, Any],
     calib: Mapping[str, Any],
@@ -406,8 +332,6 @@ def check_plausibility(
 
 def detect_garage_status(
     image_input: Union[str, Path, bytes, np.ndarray],
-    template_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH,
-    threshold: float = DEFAULT_THRESHOLD,
     annotate: bool = False,
     output_annotated_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
@@ -417,8 +341,6 @@ def detect_garage_status(
 
     Args:
         image_input: File path, bytes, or numpy cv2 image.
-        template_path: Path to the CLOSED tag template.
-        threshold: Confidence threshold for match (default: 0.55).
         annotate: If True, draws visual detection box, progress bar & ruler.
         output_annotated_path: Path where annotated image should be saved.
 
@@ -464,9 +386,6 @@ def detect_garage_status(
     scale_x = w_img / float(ref_w)
     scale_y = h_img / float(ref_h)
 
-    # Retrieve pre-scaled template bank (zero cv2.resize operations during inference)
-    prescaled_bank = get_prescaled_bank(scale_x, scale_y, template_path)
-
     y_closed = int(calib.get("y_closed", 796) * scale_y)
     y_open = int(calib.get("y_open", 240) * scale_y)
     travel_px = max(1, y_closed - y_open)
@@ -491,7 +410,7 @@ def detect_garage_status(
     else:
         img_for_aruco = img_color
 
-    # 4. Primary High-Precision Tracker: ArUco Marker ID 0
+    # 4. Geometric detector: ArUco Marker ID 0
     # First search the vertical corridor (takes ~1ms) using enhanced image
     aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax), lowlight=_lowlight)
     # If not found in corridor ROI, search the full enhanced frame
@@ -513,82 +432,6 @@ def detect_garage_status(
         detected_y = aruco_res["center_y"]
         marker_box = aruco_res["box"]
         aruco_corners = aruco_res["corners"]
-    else:
-        # 5. Secondary / Fallback Tracker: Multi-Modal Template & Color Verification
-        corridor_color = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
-        # Slice the pre-computed enhanced gray to corridor; apply a fast Gaussian
-        # blur only here (<<1ms on a small ROI) to knock out IR grain before matching.
-        corridor_gray_raw = enhanced_gray_full[c_ymin:c_ymax, c_xmin:c_xmax]
-        corridor_gray = cv2.GaussianBlur(corridor_gray_raw, (5, 5), 0) if _lowlight else corridor_gray_raw
-
-        best_score = -1.0
-        best_loc: Optional[Tuple[int, int]] = None
-        best_scale = 1.0
-        best_orig_shape = None
-
-        # Test baseline scale 1.0 first across lighting templates
-        for (tw, th), s_dict in prescaled_bank:
-            res = cv2.matchTemplate(corridor_gray, s_dict[1.00], cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            if max_val > best_score:
-                best_score = max_val
-                best_loc = max_loc
-                best_scale = 1.00
-                best_orig_shape = (tw, th)
-
-            # Early exit: if scale 1.0 gives high confidence (>= 88%), tag is locked!
-            if best_score >= 0.88:
-                break
-
-        # If scale 1.0 did not achieve high confidence, evaluate tilt/scale variants
-        if best_score < 0.88:
-            for (tw, th), s_dict in prescaled_bank:
-                for s in (0.95, 1.05, 0.90, 1.10):
-                    if s not in s_dict:
-                        continue
-                    res = cv2.matchTemplate(corridor_gray, s_dict[s], cv2.TM_CCOEFF_NORMED)
-                    _, max_val, _, max_loc = cv2.minMaxLoc(res)
-                    if max_val > best_score:
-                        best_score = max_val
-                        best_loc = max_loc
-                        best_scale = s
-                        best_orig_shape = (tw, th)
-                    if best_score >= 0.88:
-                        break
-                if best_score >= 0.88:
-                    break
-
-        tw, th = best_orig_shape if best_orig_shape is not None else (112, 38)
-        scaled_w = int(tw * best_scale * scale_x)
-        scaled_h = int(th * best_scale * scale_y)
-        candidate_box = None
-        if best_loc is not None:
-            gx = c_xmin + best_loc[0]
-            gy = c_ymin + best_loc[1]
-            candidate_box = (gx, gy, scaled_w, scaled_h)
-
-        # Multi-modal verification:
-        # - High template score (>= 0.65): direct match
-        # - Mid-travel / perspective tilt (score >= 0.48): confirmed if green badge is present!
-        if best_score >= 0.65:
-            tag_detected = True
-            tracking_mode = "TEMPLATE"
-        elif best_score >= 0.48 and candidate_box is not None and verify_tag_color(img_color, candidate_box):
-            tag_detected = True
-            tracking_mode = "TEMPLATE"
-            best_score = max(best_score, 0.72)
-        elif best_score >= threshold:
-            tag_detected = True
-            tracking_mode = "TEMPLATE"
-        else:
-            tag_detected = False
-
-        if tag_detected and candidate_box is not None:
-            # NOTE: the template datum is the match region's top edge, unlike
-            # the ArUco centre-y. This branch is dead code (no template file
-            # exists) and is deleted in Task 7.
-            detected_y = candidate_box[1]
-            marker_box = candidate_box
 
     # End inference timer
     inference_ms = round((time.perf_counter() - t_start) * 1000, 1)
@@ -628,7 +471,7 @@ def detect_garage_status(
         is_closed = False
         is_open = False
 
-    # 5. Annotation / Visualization
+    # 6. Annotation / Visualization
     annotated_saved_path = None
     if annotate or output_annotated_path:
         # In low-light / IR mode, annotate on top of the enhanced (brightened) frame
@@ -673,7 +516,7 @@ def detect_garage_status(
         curr_y = detected_y if detected_y is not None else int(y_closed - (open_percent / 100.0) * travel_px)
         cv2.line(annotated_img, (door_left, curr_y), (door_right, curr_y), theme_color, 2, cv2.LINE_AA)
 
-        # 5c. Draw detected marker (ArUco or Template)
+        # 6a. Draw detected ArUco marker
         if aruco_corners is not None:
             pts_int = np.int32(aruco_corners).reshape((-1, 1, 2))
             cv2.polylines(annotated_img, [pts_int], True, (0, 240, 255), 3, cv2.LINE_AA)
@@ -687,22 +530,8 @@ def detect_garage_status(
                 2,
                 cv2.LINE_AA,
             )
-        elif marker_box is not None:
-            mx, my, mw, mh = marker_box
-            cv2.rectangle(annotated_img, (mx, my), (mx + mw, my + mh), theme_color, 2)
-            tag_label = f"TAG: {best_score*100:.0f}%"
-            cv2.putText(
-                annotated_img,
-                tag_label,
-                (mx, max(my - 8, 20)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                theme_color,
-                2,
-                cv2.LINE_AA,
-            )
 
-        # 5d. Status card overlay with graphical progress bar
+        # 6b. Status card overlay with graphical progress bar
         card_x, card_y = 20, 75
         card_w, card_h = 490, 100
         overlay = annotated_img.copy()
@@ -726,8 +555,6 @@ def detect_garage_status(
         # Confidence & inference time text
         if tracking_mode == "ARUCO":
             conf_str = "ArUco: 100%"
-        elif tag_detected:
-            conf_str = f"Tag: {best_score*100:.0f}%"
         else:
             conf_str = "Lifted"
         card_subtext = f"{conf_str} | {inference_ms:.0f}ms"
@@ -817,8 +644,6 @@ class DetectionSmoother:
     def run(
         self,
         image_input,
-        template_path=DEFAULT_TEMPLATE_PATH,
-        threshold: float = DEFAULT_THRESHOLD,
         annotate: bool = False,
         output_annotated_path=None,
     ) -> Dict[str, Any]:
@@ -829,8 +654,6 @@ class DetectionSmoother:
         """
         raw = detect_garage_status(
             image_input=image_input,
-            template_path=template_path,
-            threshold=threshold,
             annotate=annotate,
             output_annotated_path=output_annotated_path,
         )
@@ -1000,17 +823,6 @@ def main():
         help="Optional max tracking duration in seconds",
     )
     parser.add_argument(
-        "--template",
-        default=str(DEFAULT_TEMPLATE_PATH),
-        help="Path to closed tag template image",
-    )
-    parser.add_argument(
-        "--threshold",
-        type=float,
-        default=DEFAULT_THRESHOLD,
-        help=f"Detection confidence threshold (default: {DEFAULT_THRESHOLD})",
-    )
-    parser.add_argument(
         "-a",
         "--annotate",
         action="store_true",
@@ -1078,8 +890,6 @@ def main():
 
     result = detect_garage_status(
         image_input=image_file,
-        template_path=args.template,
-        threshold=args.threshold,
         annotate=args.annotate or bool(annotated_out),
         output_annotated_path=annotated_out,
     )

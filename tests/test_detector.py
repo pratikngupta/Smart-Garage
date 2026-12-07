@@ -103,5 +103,55 @@ class ArucoDatumTests(unittest.TestCase):
         assert result["datum_y"] != box[1]
 
 
+class DeadTemplatePathTests(unittest.TestCase):
+    def test_dead_template_path_is_gone(self):
+        """The unreachable template matcher must be fully deleted."""
+        from backend.vision import detector
+
+        for name in (
+            "get_prescaled_bank",
+            "get_cached_template",
+            "verify_tag_color",
+            "_TEMPLATE_CACHE",
+            "_PRESCALED_BANK",
+        ):
+            assert not hasattr(detector, name), f"{name} still exists"
+
+    def test_detect_garage_status_still_returns_all_keys(self):
+        """Deleting the template branch must not change the return contract."""
+        from pathlib import Path
+
+        from backend.vision import detector
+
+        snapshot = Path("snapshots/ha_live.jpg")
+        if not snapshot.exists():
+            self.skipTest("snapshots/ha_live.jpg not present")
+
+        result = detector.detect_garage_status(str(snapshot))
+
+        expected_keys = {
+            "status",
+            "open_percent",
+            "is_closed",
+            "is_open",
+            "confidence",
+            "inference_ms",
+            "tag_detected",
+            "tracking_mode",
+            "y_pos",
+            "marker_box",
+            "annotated_path",
+            "lowlight",
+            "y_closed",
+            "y_open",
+            "tag_panel",
+            "valid",
+            "rejection_reason",
+            "datum_y",
+        }
+        missing = expected_keys - set(result)
+        assert not missing, f"missing keys: {missing}"
+
+
 if __name__ == "__main__":
     unittest.main()
