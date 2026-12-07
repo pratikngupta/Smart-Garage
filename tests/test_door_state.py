@@ -11,11 +11,13 @@ from backend.vision.door_state import (
 
 # detector.py imports cv2/numpy; the defaults-agreement test skips when the
 # import fails rather than erroring the suite on environments without them.
+# Narrowed to ImportError so a genuine SyntaxError/NameError in detector.py
+# fails the suite instead of silently skipping the drift guard.
 try:
     from backend.vision.detector import DEFAULT_CALIBRATION
 
     _DETECTOR_IMPORT_ERROR = None
-except Exception as _exc:  # pragma: no cover - environment-dependent
+except ImportError as _exc:  # pragma: no cover - environment-dependent
     DEFAULT_CALIBRATION = None
     _DETECTOR_IMPORT_ERROR = _exc
 

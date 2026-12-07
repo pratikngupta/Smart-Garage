@@ -1,0 +1,107 @@
+# tests/test_detector.py
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from backend.vision.detector import check_plausibility
+
+# Calibration fixture mirroring calibration.json (reference resolution 2304x1296).
+CALIB = {
+    "reference_resolution": [2304, 1296],
+    "y_closed": 453,
+    "y_open": 180,
+    "door_frame_left": 522,
+    "door_frame_right": 1546,
+    "y_plausibility_margin_ratio": 0.15,
+    "marker_size_tolerance": 0.35,
+}
+
+
+def detection(datum_y=300, box=(900, 270, 120, 60)):
+    return {"datum_y": datum_y, "box": box}
+
+
+class CheckPlausibilityTests(unittest.TestCase):
+    def test_detection_within_travel_is_valid(self):
+        # travel = 453-180 = 273; margin = 0.15*273 = 40.95 -> valid band [139.05, 493.95]
+        ok, reason = check_plausibility(detection(datum_y=300), CALIB, 1.0, 1.0)
+        assert ok is True
+        assert reason is None
+
+    def test_detection_below_closed_is_out_of_travel(self):
+        # 500 is below y_closed=453 and beyond the 40.95px margin (493.95)
+        ok, reason = check_plausibility(detection(datum_y=500), CALIB, 1.0, 1.0)
+        assert ok is False
+        assert reason == "out_of_travel"
+
+    def test_detection_above_open_is_out_of_travel(self):
+        # 100 is above y_open=180 and beyond the margin (139.05)
+        ok, reason = check_plausibility(detection(datum_y=100), CALIB, 1.0, 1.0)
+        assert ok is False
+        assert reason == "out_of_travel"
+
+    def test_detection_outside_door_frame_is_rejected(self):
+        # Box centred at x=100 lies left of door_frame_left=522
+        ok, reason = check_plausibility(detection(box=(50, 270, 100, 60)), CALIB, 1.0, 1.0)
+        assert ok is False
+        assert reason == "outside_door_frame"
+
+    def test_implausible_marker_width_is_rejected(self):
+        calib = dict(CALIB, marker_width_px=100)
+        # Detected width 200 deviates 100% from the calibrated 100px, beyond ±35%
+        ok, reason = check_plausibility(detection(box=(900, 270, 200, 60)), calib, 1.0, 1.0)
+        assert ok is False
+        assert reason == "implausible_size"
+
+    def test_missing_marker_width_skips_size_check(self):
+        # marker_width_px is not written until calibration captures it (Task 12);
+        # without it the size check must be skipped, not failed.
+        assert "marker_width_px" not in CALIB
+        ok, reason = check_plausibility(detection(box=(900, 270, 400, 60)), CALIB, 1.0, 1.0)
+        assert ok is True
+        assert reason is None
+
+    def test_degenerate_calibration_is_rejected(self):
+        calib = dict(CALIB, y_closed=300, y_open=300)
+        ok, reason = check_plausibility(detection(datum_y=300), calib, 1.0, 1.0)
+        assert ok is False
+        assert reason == "degenerate_calibration"
+
+
+class ArucoDatumTests(unittest.TestCase):
+    def test_aruco_branch_reports_centre_y_datum(self):
+        """The ArUco branch must report the marker's vertical centre as datum_y,
+        not the box top edge."""
+        import cv2
+
+        from backend.vision import detector
+
+        # generateImageMarker is OpenCV 5's name for the old drawMarker.
+        marker = cv2.aruco.generateImageMarker(
+            cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), 0, 200
+        )
+        frame = np.full((1296, 2304, 3), 255, np.uint8)
+        top_y, left_x = 250, 900
+        frame[top_y : top_y + 200, left_x : left_x + 200] = cv2.cvtColor(
+            marker, cv2.COLOR_GRAY2BGR
+        )
+
+        with mock.patch.object(
+            detector, "load_calibration", return_value=dict(CALIB)
+        ):
+            result = detector.detect_garage_status(frame)
+
+        assert result["tag_detected"] is True
+        assert result["valid"] is True
+        assert result["rejection_reason"] is None
+        box = result["marker_box"]
+        centre_y = box[1] + box[3] / 2.0
+        # datum_y tracks the box centre (sub-pixel corner refinement aside),
+        # and is clearly not the top edge.
+        assert abs(result["datum_y"] - centre_y) <= 3
+        assert result["datum_y"] != box[1]
+
+
+if __name__ == "__main__":
+    unittest.main()

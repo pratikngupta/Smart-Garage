@@ -15,7 +15,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -352,6 +352,58 @@ def get_prescaled_bank(scale_x: float, scale_y: float, primary_path: Union[str, 
     return bank
 
 
+def check_plausibility(
+    detection: Dict[str, Any],
+    calib: Mapping[str, Any],
+    scale_x: float,
+    scale_y: float,
+) -> Tuple[bool, Optional[str]]:
+    """Pure plausibility gate for a single detection — no image I/O.
+
+    A detection is plausible only when all of these hold:
+      - its centre-y datum lies within the calibrated travel band plus
+        ``y_plausibility_margin_ratio * travel`` margin (scaled by ``scale_y``);
+      - its box lies inside the door frame x-range (scaled by ``scale_x``);
+      - when calibration records ``marker_width_px``, its apparent width is
+        within ``marker_size_tolerance`` of the calibrated width. The key is
+        absent until calibration captures it, in which case the size check is
+        skipped rather than guessed at.
+
+    Returns ``(True, None)`` or ``(False, reason)`` with reason one of
+    ``"degenerate_calibration"``, ``"out_of_travel"``, ``"outside_door_frame"``,
+    ``"implausible_size"``.
+    """
+
+    def _key(name: str) -> Any:
+        return calib.get(name, DEFAULT_CALIBRATION[name])
+
+    y_closed = float(_key("y_closed"))
+    y_open = float(_key("y_open"))
+    if y_closed == y_open:
+        return False, "degenerate_calibration"
+
+    travel = (y_closed - y_open) * scale_y
+    margin = float(_key("y_plausibility_margin_ratio")) * travel
+    datum_y = detection["datum_y"]
+    if datum_y < y_open * scale_y - margin or datum_y > y_closed * scale_y + margin:
+        return False, "out_of_travel"
+
+    box_x, _, box_w, _ = detection["box"]
+    frame_left = float(_key("door_frame_left")) * scale_x
+    frame_right = float(_key("door_frame_right")) * scale_x
+    if box_x < frame_left or box_x + box_w > frame_right:
+        return False, "outside_door_frame"
+
+    marker_width_px = calib.get("marker_width_px")
+    if marker_width_px is not None:
+        expected_w = float(marker_width_px) * scale_x
+        tolerance = float(_key("marker_size_tolerance"))
+        if abs(box_w - expected_w) > tolerance * expected_w:
+            return False, "implausible_size"
+
+    return True, None
+
+
 def detect_garage_status(
     image_input: Union[str, Path, bytes, np.ndarray],
     template_path: Union[str, Path] = DEFAULT_TEMPLATE_PATH,
@@ -379,6 +431,10 @@ def detect_garage_status(
             - confidence: float
             - inference_ms: float
             - tag_detected: bool
+            - valid: bool — a plausible detection occurred (False on a miss or
+              a plausibility rejection)
+            - rejection_reason: str or None — why the detection was rejected
+            - datum_y: int or None — the marker's vertical centre in pixels
             - y_pos: int or None
             - marker_box: (x, y, w, h) or None
             - annotated_path: str or None
@@ -453,6 +509,7 @@ def detect_garage_status(
         tag_detected = True
         tracking_mode = "ARUCO"
         best_score = 1.0
+        # center_y is the marker's vertical centre — the single position datum.
         detected_y = aruco_res["center_y"]
         marker_box = aruco_res["box"]
         aruco_corners = aruco_res["corners"]
@@ -527,13 +584,24 @@ def detect_garage_status(
             tag_detected = False
 
         if tag_detected and candidate_box is not None:
+            # NOTE: the template datum is the match region's top edge, unlike
+            # the ArUco centre-y. This branch is dead code (no template file
+            # exists) and is deleted in Task 7.
             detected_y = candidate_box[1]
             marker_box = candidate_box
 
     # End inference timer
     inference_ms = round((time.perf_counter() - t_start) * 1000, 1)
 
+    valid = False
+    rejection_reason: Optional[str] = None
+    datum_y: Optional[int] = None
+
     if tag_detected and detected_y is not None:
+        datum_y = int(detected_y)
+        valid, rejection_reason = check_plausibility(
+            {"datum_y": datum_y, "box": marker_box}, calib, scale_x, scale_y
+        )
         lift_distance = y_closed - detected_y
         raw_pct = (lift_distance / travel_px) * 100.0
         open_percent = int(round(np.clip(raw_pct, 0.0, 100.0)))
@@ -710,6 +778,9 @@ def detect_garage_status(
         "confidence": max(0.0, float(best_score)),  # clamp: never expose negative scores
         "inference_ms": inference_ms,
         "tag_detected": tag_detected,
+        "valid": valid,
+        "rejection_reason": rejection_reason,
+        "datum_y": datum_y,
         "tracking_mode": tracking_mode,
         "y_pos": detected_y,
         "marker_box": marker_box,
