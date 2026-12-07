@@ -352,3 +352,117 @@ class CommandHandlingTests(TestCase):
         assert state.state == "CLOSED"
         assert state.confirmed is True
         assert state.fault is None
+
+
+class StallDetectionTests(TestCase):
+    def setUp(self):
+        self.machine = DoorStateMachine(DoorStateConfig())
+        self.now = 0.0
+
+    def feed(self, command=None, **kwargs):
+        state = self.machine.update(obs(now=self.now, **kwargs), command)
+        self.now += 1.0
+        return state
+
+    def directed_open(self):
+        """Confirm CLOSED, then issue a directed open on the next frame."""
+        for _ in range(3):
+            self.feed(pct=0)
+        return self.feed(command=Command("open", "opening", self.now), pct=0)
+
+    def feed_flat(self, count, pct):
+        """Feed ``count`` identical valid frames; return the last state."""
+        state = self.feed(pct=pct)
+        for _ in range(count - 1):
+            state = self.feed(pct=pct)
+        return state
+
+    def test_stall_after_flat_frames(self):
+        self.directed_open()
+        self.feed(pct=30)  # the door starts moving; command corroborated
+        # stall_frames flat frames at pct=30.
+        state = self.feed_flat(5, 30)
+        assert state.state == "STALLED"
+        # A door stopped mid-travel is not closed: STALLED publishes "open".
+        assert state.ha_state == "open"
+        assert state.motion == "stalled"
+
+    def test_stall_needs_movement_below_threshold(self):
+        self.directed_open()
+        # More than stall_frames observations, each moving 5% > 1%.
+        state = self.feed(pct=35)
+        for pct in (40, 45, 50, 55, 60, 65):
+            state = self.feed(pct=pct)
+        assert state.state == "OPENING"
+        assert state.state != "STALLED"
+
+
+class CameraHealthTests(TestCase):
+    def setUp(self):
+        self.machine = DoorStateMachine(DoorStateConfig())
+        self.now = 0.0
+
+    def feed(self, **kwargs):
+        state = self.machine.update(obs(now=self.now, **kwargs))
+        self.now += 1.0
+        return state
+
+    def feed_alternating(self, count):
+        """Feed ``count`` observations, first valid, then alternating."""
+        state = self.feed(pct=30)
+        for i in range(1, count):
+            valid = i % 2 == 0
+            state = self.feed(valid=valid, pct=30 if valid else None)
+        return state
+
+    def test_detection_rate_below_minimum_degrades(self):
+        # health_window observations, half invalid.
+        state = self.feed_alternating(20)
+        assert state.detection_rate == 0.5
+        assert state.degraded is True
+
+    def test_detection_rate_above_minimum_does_not_degrade(self):
+        # 16 of 20 valid, misses never consecutive.
+        state = self.feed(pct=30)
+        for i in range(19):
+            valid = i % 5 != 3
+            state = self.feed(valid=valid, pct=30 if valid else None)
+        assert state.detection_rate == 0.8
+        assert state.degraded is False
+
+    def test_unknown_yields_no_ha_state(self):
+        state = self.feed(valid=False, pct=None)
+        for _ in range(3):
+            state = self.feed(valid=False, pct=None)
+        assert state.state == "UNKNOWN"
+        # UNKNOWN means the cover is unavailable: no HA state at all.
+        assert state.ha_state is None
+
+    def test_degraded_does_not_yield_none(self):
+        for _ in range(3):
+            self.feed(pct=0)  # CLOSED confirmed
+        # 17 more observations (9 invalid, 8 valid, alternating) fill the
+        # health window at 11/20 valid = 0.55 < 0.6 while the miss ladder
+        # never reaches its hold window, so only health can degrade here.
+        state = self.feed(valid=False, pct=None)
+        for i in range(16):
+            valid = i % 2 == 0
+            state = self.feed(valid=valid, pct=0 if valid else None)
+        assert state.state == "CLOSED"
+        assert state.degraded is True
+        # Degraded keeps the last known HA state; only UNKNOWN is None.
+        assert state.ha_state == "closed"
+
+    def test_miss_degradation_survives_recovery_while_health_low(self):
+        # The two degradation sources compose: a recovered camera (one good
+        # frame) must not silently clear a miss-induced degradation while
+        # the health window is still below the minimum.
+        for _ in range(3):
+            self.feed(pct=0)  # CLOSED confirmed
+        self.feed(valid=False, pct=None)
+        self.feed(pct=0)
+        for _ in range(15):  # the miss ladder degrades the confirmed CLOSED
+            self.feed(valid=False, pct=None)
+        state = self.feed(pct=0)  # camera recovers: one valid frame
+        assert state.degraded is True
+        assert state.ha_state == "closed"

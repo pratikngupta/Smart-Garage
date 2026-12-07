@@ -5,12 +5,12 @@ machine can be tested exhaustively without images or a broker.
 
 This is Task 1 of the robust-door-state plan: configuration and terminal
 confirmation. Miss handling landed as Task 2; command/intent fusion landed
-as Task 3; stall/health reporting (Task 4) lands in this module as a marked
-stub.
+as Task 3; stall detection and camera health landed as Task 4.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any
@@ -22,6 +22,8 @@ _HA_STATE_BY_DOOR_STATE = {
     "OPEN": "open",
     "OPENING": "opening",
     "CLOSING": "closing",
+    # A door stopped mid-travel is not closed: STALLED publishes "open".
+    "STALLED": "open",
     "UNKNOWN": None,
 }
 
@@ -105,6 +107,10 @@ class DoorStateMachine:
         self._miss_count = 0
         self._stale = False
         self._degraded = False
+        self._stall_count = 0
+        # Rolling validity of the last health_window observations, oldest
+        # first; drives detection_rate and health-based degradation.
+        self._health: deque[bool] = deque(maxlen=self._config.health_window)
         self._last_valid_pct: float | None = None
         self._last_confirmed_at: float | None = None
         self._last_confirmed_ha_state: str | None = None
@@ -120,6 +126,8 @@ class DoorStateMachine:
         observation: Observation,
         command: Command | None = None,
     ) -> DoorState:
+        self._record_health(observation)
+
         if command is not None:
             self._apply_command(command)
 
@@ -193,9 +201,7 @@ class DoorStateMachine:
             self._confirmed = True
             reason = "command_corroborated"
 
-        # Task 4 (stall detection) inspects movement continuity here: a
-        # moving state whose position barely changes for stall_frames
-        # consecutive frames goes to STALLED.
+        reason = self._track_stall(pct, reason)
 
         if self._closed_run >= self._config.confirm_closed_frames:
             self._state = "CLOSED"
@@ -337,10 +343,66 @@ class DoorStateMachine:
         self._degraded = False
         return self._snapshot("miss_unknown")
 
-    def _snapshot(self, reason: str) -> DoorState:
-        motion = {"OPENING": "opening", "CLOSING": "closing"}.get(
-            self._state, "still"
+    def _track_stall(self, pct: float, reason: str) -> str:
+        """Count flat frames in a moving state; enter STALLED at the limit.
+
+        A frame is flat when its position changed by at most
+        ``stall_delta_percent`` from the previous valid position. Entering
+        STALLED closes an open command window with NO fault: the move was
+        observed, it just stopped, so the "commanded but never seen"
+        expectation is void. Any state outside OPENING/CLOSING resets the
+        count, and terminal confirmation later in ``update()`` still wins
+        over a stall in the same frame.
+        """
+        if self._state not in ("OPENING", "CLOSING"):
+            self._stall_count = 0
+            return reason
+        if (
+            self._last_valid_pct is not None
+            and abs(pct - self._last_valid_pct)
+            <= self._config.stall_delta_percent
+        ):
+            self._stall_count += 1
+        else:
+            self._stall_count = 0
+        if self._stall_count >= self._config.stall_frames:
+            self._state = "STALLED"
+            self._stall_count = 0
+            self._clear_command_window()
+            return "stalled"
+        return reason
+
+    def _record_health(self, observation: Observation) -> None:
+        """Append this observation's validity to the rolling health window."""
+        self._health.append(
+            observation.valid
+            and observation.camera_ok
+            and observation.position_pct is not None
         )
+
+    def _detection_rate(self) -> float:
+        """Valid fraction of the health window; 1.0 before anything is seen."""
+        if not self._health:
+            return 1.0
+        return sum(self._health) / len(self._health)
+
+    def _health_degraded(self) -> bool:
+        """True once a FULL window of observations falls below the minimum.
+
+        A partial window must not degrade: early frames carry too little
+        evidence, and existing hold/ladder behavior depends on it.
+        """
+        maxlen = self._health.maxlen
+        if not maxlen or len(self._health) < maxlen:
+            return False
+        return self._detection_rate() < self._config.min_detection_rate
+
+    def _snapshot(self, reason: str) -> DoorState:
+        motion = {
+            "OPENING": "opening",
+            "CLOSING": "closing",
+            "STALLED": "stalled",
+        }.get(self._state, "still")
         ha_state = _HA_STATE_BY_DOOR_STATE.get(self._state)
         if self._state == "FAULT":
             # A faulted command keeps the last confirmed HA state rather
@@ -357,9 +419,9 @@ class DoorStateMachine:
             motion=motion,
             confirmed=self._confirmed,
             stale=self._stale,
-            degraded=self._degraded,
+            degraded=self._degraded or self._health_degraded(),
             fault=self._fault,
             last_confirmed_at=self._last_confirmed_at,
-            detection_rate=1.0,  # Task 4 computes the rolling detection rate.
+            detection_rate=self._detection_rate(),
             reason=reason,
         )
