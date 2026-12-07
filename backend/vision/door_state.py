@@ -4,8 +4,9 @@ Pure Python by constraint: no cv2, no numpy, no MQTT imports, so the
 machine can be tested exhaustively without images or a broker.
 
 This is Task 1 of the robust-door-state plan: configuration and terminal
-confirmation. Miss handling landed as Task 2; command/intent fusion (Task 3)
-and stall/health reporting (Task 4) land in this module as marked stubs.
+confirmation. Miss handling landed as Task 2; command/intent fusion landed
+as Task 3; stall/health reporting (Task 4) lands in this module as a marked
+stub.
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class Command:
-    """Operator intent. Task 1 defines the shape; Task 3 consumes it."""
+    """Operator intent, consumed by ``update()`` as the command branch."""
 
     kind: str  # "open" | "close" | "stop" | "trigger"
     direction: str | None = None  # "opening" | "closing" | None
@@ -106,21 +107,29 @@ class DoorStateMachine:
         self._degraded = False
         self._last_valid_pct: float | None = None
         self._last_confirmed_at: float | None = None
+        self._last_confirmed_ha_state: str | None = None
+        self._fault: str | None = None
+        # The active command window: when it opened, which direction it
+        # expects, and whether vision has corroborated the commanded move.
+        self._commanded_at: float | None = None
+        self._command_direction: str | None = None
+        self._command_confirmed = False
 
     def update(
         self,
         observation: Observation,
         command: Command | None = None,
     ) -> DoorState:
-        # Task 3 (intent fusion) consumes ``command`` here: directed commands
-        # and toggle notifications open a travel window. While such a window
-        # is open, misses hold the moving state up to travel_timeout_sec
-        # instead of running the hold/degrade ladder below.
+        if command is not None:
+            self._apply_command(command)
+
         if (
             not observation.valid
             or not observation.camera_ok
             or observation.position_pct is None
         ):
+            if self._command_window_open():
+                return self._handle_miss_in_command_window(observation.now)
             return self._handle_miss()
 
         self._miss_count = 0
@@ -161,8 +170,24 @@ class DoorStateMachine:
             > self._config.motion_deadband_percent
         ):
             self._state = "OPENING" if pct > self._last_valid_pct else "CLOSING"
-            self._confirmed = False
+            if not self._command_confirmed:
+                # A corroborated command window keeps its confirmed status
+                # across subsequent motion frames.
+                self._confirmed = False
             reason = "motion_observed"
+
+        # Command corroboration: a valid frame showing movement beyond the
+        # motion deadband corroborates an open, unconfirmed command window.
+        if (
+            self._commanded_at is not None
+            and not self._command_confirmed
+            and self._last_valid_pct is not None
+            and abs(pct - self._last_valid_pct)
+            > self._config.motion_deadband_percent
+        ):
+            self._command_confirmed = True
+            self._confirmed = True
+            reason = "command_corroborated"
 
         # Task 4 (stall detection) inspects movement continuity here: a
         # moving state whose position barely changes for stall_frames
@@ -172,17 +197,101 @@ class DoorStateMachine:
             self._state = "CLOSED"
             self._confirmed = True
             self._last_confirmed_at = observation.now
+            self._last_confirmed_ha_state = "closed"
             self._closed_run = 0
+            # A confirmed terminal state clears any fault and closes the
+            # command window: the move it tracked is over.
+            self._fault = None
+            self._clear_command_window()
             reason = "closed_confirmed"
         elif self._open_run >= self._config.confirm_open_frames:
             self._state = "OPEN"
             self._confirmed = True
             self._last_confirmed_at = observation.now
+            self._last_confirmed_ha_state = "open"
             self._open_run = 0
+            self._fault = None
+            self._clear_command_window()
             reason = "open_confirmed"
 
         self._last_valid_pct = pct
+        if self._command_window_expired(observation.now):
+            return self._raise_command_fault()
         return self._snapshot(reason)
+
+    def _apply_command(self, command: Command) -> None:
+        """Open, replace, or close the command window from operator intent.
+
+        A directed command enters its moving state immediately — no Home
+        Assistant regression during motor startup — flagged unconfirmed until
+        vision corroborates. A toggle infers its direction from the machine's
+        own believed state; when that is not inferable, no expected direction
+        is recorded and vision alone decides. Any command clears an existing
+        fault.
+        """
+        self._fault = None
+        if command.kind == "stop":
+            self._clear_command_window()
+            return
+        direction = command.direction
+        if command.kind == "trigger" and direction is None:
+            direction = {"CLOSED": "opening", "OPEN": "closing"}.get(
+                self._state
+            )
+        if direction not in ("opening", "closing"):
+            # Not inferable: leave any existing window untouched and rely on
+            # vision alone.
+            return
+        self._commanded_at = command.at
+        self._command_direction = direction
+        self._command_confirmed = False
+        self._state = "OPENING" if direction == "opening" else "CLOSING"
+        self._confirmed = False
+
+    def _command_window_open(self) -> bool:
+        """True while a commanded move is open and not yet corroborated."""
+        return self._commanded_at is not None and not self._command_confirmed
+
+    def _command_window_expired(self, now: float) -> bool:
+        return (
+            self._commanded_at is not None
+            and not self._command_confirmed
+            and now - self._commanded_at >= self._config.travel_timeout_sec
+        )
+
+    def _clear_command_window(self) -> None:
+        self._commanded_at = None
+        self._command_direction = None
+        self._command_confirmed = False
+
+    def _raise_command_fault(self) -> DoorState:
+        """FAULT means exactly one thing: a move was commanded, never observed."""
+        self._state = "FAULT"
+        self._fault = "commanded_move_not_observed"
+        self._confirmed = False
+        self._stale = False
+        self._degraded = False
+        self._clear_command_window()
+        return self._snapshot("command_timeout")
+
+    def _handle_miss_in_command_window(self, now: float) -> DoorState:
+        """A miss inside an open command window holds the moving state.
+
+        The hold/degrade/UNKNOWN ladder is suspended here: a vision miss
+        during a commanded move is evidence the door is still moving, not
+        evidence it arrived. The hold ends in corroboration, a confirmed
+        terminal, or the travel timeout raising a fault.
+        """
+        if (
+            self._commanded_at is not None
+            and now - self._commanded_at >= self._config.travel_timeout_sec
+        ):
+            return self._raise_command_fault()
+        self._closed_run = 0
+        self._open_run = 0
+        self._stale = True
+        self._degraded = False
+        return self._snapshot("command_window_hold")
 
     def _handle_miss(self) -> DoorState:
         """Hold, then degrade, then fall back to UNKNOWN across misses.
@@ -220,9 +329,14 @@ class DoorStateMachine:
         motion = {"OPENING": "opening", "CLOSING": "closing"}.get(
             self._state, "still"
         )
+        ha_state = _HA_STATE_BY_DOOR_STATE.get(self._state)
+        if self._state == "FAULT":
+            # A faulted command keeps the last confirmed HA state rather
+            # than dropping to unknown.
+            ha_state = self._last_confirmed_ha_state
         return DoorState(
             state=self._state,
-            ha_state=_HA_STATE_BY_DOOR_STATE.get(self._state),
+            ha_state=ha_state,
             position_pct=(
                 None
                 if self._last_valid_pct is None
@@ -232,7 +346,7 @@ class DoorStateMachine:
             confirmed=self._confirmed,
             stale=self._stale,
             degraded=self._degraded,
-            fault=None,  # Task 3 raises faults for unobserved commands.
+            fault=self._fault,
             last_confirmed_at=self._last_confirmed_at,
             detection_rate=1.0,  # Task 4 computes the rolling detection rate.
             reason=reason,

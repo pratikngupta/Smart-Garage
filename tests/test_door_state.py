@@ -1,7 +1,12 @@
 # tests/test_door_state.py
 from unittest import TestCase
 
-from backend.vision.door_state import DoorStateConfig, DoorStateMachine, Observation
+from backend.vision.door_state import (
+    Command,
+    DoorStateConfig,
+    DoorStateMachine,
+    Observation,
+)
 
 
 def obs(valid=True, pct=None, camera_ok=True, now=0.0):
@@ -185,3 +190,145 @@ class MissHandlingTests(TestCase):
         state = self.feed_misses(3)  # degraded
         assert state.position_pct == 0
         assert state.position_pct != 100
+
+    def test_miss_during_unconfirmed_motion_goes_unknown(self):
+        # Pins the Task 2 fallback that Task 3 gates: vision-only motion
+        # enters OPENING unconfirmed, and misses past the hold window fall
+        # to UNKNOWN because nothing confirmed the move. Only a commanded
+        # move (see CommandHandlingTests) is held inside an open window.
+        self.confirm_closed()
+        self.feed(pct=50)  # motion entry -> OPENING, unconfirmed
+        state = self.feed_misses(4)
+        assert state.state == "UNKNOWN"
+        assert state.confirmed is False
+
+    def test_valid_frame_resets_miss_counter(self):
+        # 2 misses, 1 valid frame, 3 misses must still hold: the valid frame
+        # resets the miss counter, so the ladder has not reached the end of
+        # the hold window. Without the reset this would degrade.
+        self.confirm_closed()
+        self.feed_misses(2)
+        self.feed(pct=0)
+        state = self.feed_misses(3)
+        assert state.state == "CLOSED"
+        assert state.degraded is False
+        assert state.stale is True
+
+
+class CommandHandlingTests(TestCase):
+    def setUp(self):
+        self.machine = DoorStateMachine(DoorStateConfig())
+        self.now = 0.0
+
+    def feed(self, command=None, **kwargs):
+        state = self.machine.update(obs(now=self.now, **kwargs), command)
+        self.now += 1.0
+        return state
+
+    def confirm_closed(self):
+        for _ in range(3):
+            self.feed(pct=0)
+
+    def directed_open(self):
+        """Confirm CLOSED, then issue a directed open on the next frame."""
+        self.confirm_closed()
+        return self.feed(command=Command("open", "opening", self.now), pct=0)
+
+    def feed_misses(self, count):
+        """Feed ``count`` invalid observations; return the last DoorState."""
+        state = self.feed(valid=False, pct=None)
+        for _ in range(count - 1):
+            state = self.feed(valid=False, pct=None)
+        return state
+
+    def drive_to_fault(self):
+        """Feed misses until the travel timeout raises the fault."""
+        for _ in range(60):
+            state = self.feed(valid=False, pct=None)
+            if state.state == "FAULT":
+                return state
+        raise AssertionError("travel timeout never raised a fault")
+
+    def test_directed_open_enters_unconfirmed_opening(self):
+        state = self.directed_open()
+        assert state.state == "OPENING"
+        assert state.confirmed is False
+        assert state.ha_state == "opening"
+
+    def test_corroboration_confirms_the_move(self):
+        self.directed_open()
+        state = self.feed(pct=30)
+        assert state.state == "OPENING"
+        assert state.confirmed is True
+
+    def test_miss_during_commanded_move_holds_moving(self):
+        # A vision miss during a commanded move is evidence the door is
+        # still moving, not evidence it arrived: the miss ladder must not
+        # fire inside the open window.
+        self.directed_open()
+        state = self.feed_misses(4)
+        assert state.state == "OPENING"
+        assert state.state != "UNKNOWN"
+
+    def test_unobserved_move_raises_fault(self):
+        self.directed_open()
+        state = self.drive_to_fault()
+        assert state.state == "FAULT"
+        assert state.fault == "commanded_move_not_observed"
+        # The fault persists until a new command or a confirmed terminal.
+        state = self.feed(valid=False, pct=None)
+        assert state.state == "FAULT"
+        assert state.fault == "commanded_move_not_observed"
+
+    def test_trigger_infers_direction_from_believed_state(self):
+        self.confirm_closed()
+        state = self.feed(command=Command("trigger", None, self.now), pct=0)
+        assert state.state == "OPENING"
+        assert state.confirmed is False
+        assert state.ha_state == "opening"
+
+    def test_trigger_without_inferable_direction_stays_vision_only(self):
+        state = self.feed(command=Command("trigger", None, self.now), pct=0)
+        assert state.state == "UNKNOWN"
+        assert state.confirmed is False
+        # Vision alone still works: motion entry and the normal miss ladder
+        # apply, with no command window holding the state.
+        state = self.feed(pct=50)
+        assert state.state == "OPENING"
+        state = self.feed_misses(4)
+        assert state.state == "UNKNOWN"
+
+    def test_stop_cancels_the_command_window(self):
+        self.directed_open()
+        self.feed(command=Command("stop", None, self.now), pct=0)
+        # With the window cleared, misses follow the normal Task 2 ladder:
+        # an unconfirmed OPENING degrades to UNKNOWN past the hold window.
+        state = self.feed_misses(4)
+        assert state.state == "UNKNOWN"
+
+    def test_superseded_command_does_not_raise_fault(self):
+        self.directed_open()
+        state = self.feed(pct=30)  # door starts moving up
+        assert state.fault is None
+        self.feed(command=Command("close", "closing", self.now), pct=30)
+        state = self.feed(pct=10)  # corroboration of closing
+        assert state.state == "CLOSING"
+        assert state.confirmed is True
+        assert state.fault is None
+
+    def test_fault_clears_on_new_command(self):
+        self.directed_open()
+        self.drive_to_fault()
+        state = self.feed(command=Command("open", "opening", self.now), pct=0)
+        assert state.fault is None
+        assert state.state == "OPENING"
+
+    def test_fault_clears_on_confirmed_terminal(self):
+        self.directed_open()
+        self.drive_to_fault()
+        self.feed(pct=0)
+        self.feed(pct=0)
+        state = self.feed(pct=0)
+        assert state.state == "CLOSED"
+        assert state.confirmed is True
+        assert state.fault is None
