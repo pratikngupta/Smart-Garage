@@ -46,10 +46,29 @@ class DoorStateConfig:
 
     @classmethod
     def from_calibration(cls, calib: Mapping[str, Any]) -> DoorStateConfig:
-        """Build from a calibration.json mapping; absent keys keep defaults."""
+        """Build from a calibration.json mapping; absent keys keep defaults.
+
+        Raises ValueError when the merged configuration misorders the stall
+        invariant: ``stall_frames`` must exceed both confirmation runs, or a
+        door commanded open that never moves could report STALLED before the
+        terminal confirmation runs complete. A misconfiguration must be loud
+        at load time, never silently clamped.
+        """
         known = {f.name for f in fields(cls)}
         overrides = {k: v for k, v in calib.items() if k in known and v is not None}
-        return cls(**overrides)
+        config = cls(**overrides)
+        if not (
+            config.stall_frames
+            > config.confirm_closed_frames
+            and config.stall_frames > config.confirm_open_frames
+        ):
+            raise ValueError(
+                "stall_frames must exceed both confirm_closed_frames and "
+                f"confirm_open_frames, got stall_frames={config.stall_frames}, "
+                f"confirm_closed_frames={config.confirm_closed_frames}, "
+                f"confirm_open_frames={config.confirm_open_frames}"
+            )
+        return config
 
 
 @dataclass(frozen=True)
@@ -390,7 +409,10 @@ class DoorStateMachine:
         """True once a FULL window of observations falls below the minimum.
 
         A partial window must not degrade: early frames carry too little
-        evidence, and existing hold/ladder behavior depends on it.
+        evidence. The miss ladder has no dependency on health at all; the
+        real constraint is that degradation requires a full window, as
+        test_valid_frame_clears_stale_and_degraded pins (8 observations at
+        rate 0.5 stay degraded=False).
         """
         maxlen = self._health.maxlen
         if not maxlen or len(self._health) < maxlen:

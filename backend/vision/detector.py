@@ -44,6 +44,18 @@ DEFAULT_CALIBRATION: Dict[str, Any] = {
     "door_frame_floor": 860,
     "closed_deadband_percent": 3,
     "open_deadband_percent": 95,
+    "confirm_closed_frames": 3,
+    "confirm_open_frames": 2,
+    "miss_hold_frames": 4,
+    "travel_timeout_sec": 45,
+    "stall_frames": 5,
+    "stall_delta_percent": 1,
+    "position_window": 5,
+    "y_plausibility_margin_ratio": 0.15,
+    "marker_size_tolerance": 0.35,
+    "health_window": 20,
+    "min_detection_rate": 0.6,
+    "motion_deadband_percent": 1,
 }
 
 _CALIBRATION_CACHE: Dict[str, Any] = {}

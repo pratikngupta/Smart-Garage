@@ -1,4 +1,5 @@
 # tests/test_door_state.py
+from dataclasses import fields
 from unittest import TestCase
 
 from backend.vision.door_state import (
@@ -7,6 +8,16 @@ from backend.vision.door_state import (
     DoorStateMachine,
     Observation,
 )
+
+# detector.py imports cv2/numpy; the defaults-agreement test skips when the
+# import fails rather than erroring the suite on environments without them.
+try:
+    from backend.vision.detector import DEFAULT_CALIBRATION
+
+    _DETECTOR_IMPORT_ERROR = None
+except Exception as _exc:  # pragma: no cover - environment-dependent
+    DEFAULT_CALIBRATION = None
+    _DETECTOR_IMPORT_ERROR = _exc
 
 
 def obs(valid=True, pct=None, camera_ok=True, now=0.0):
@@ -466,3 +477,63 @@ class CameraHealthTests(TestCase):
         state = self.feed(pct=0)  # camera recovers: one valid frame
         assert state.degraded is True
         assert state.ha_state == "closed"
+
+
+class ConfigPlumbingTests(TestCase):
+    def test_config_defaults_agree_with_calibration_defaults(self):
+        # Guards against drift: every DoorStateConfig field must exist in
+        # DEFAULT_CALIBRATION with the same value. Iterates the dataclass
+        # fields, not a hardcoded list, so a renamed field fails here.
+        if DEFAULT_CALIBRATION is None:
+            self.skipTest(
+                "DEFAULT_CALIBRATION not importable "
+                f"(backend.vision.detector needs cv2/numpy): {_DETECTOR_IMPORT_ERROR}"
+            )
+        defaults = DoorStateConfig()
+        for field in fields(DoorStateConfig):
+            key = field.name
+            assert key in DEFAULT_CALIBRATION, f"{key} missing from DEFAULT_CALIBRATION"
+            assert DEFAULT_CALIBRATION[key] == getattr(defaults, key), (
+                f"{key}: DEFAULT_CALIBRATION has {DEFAULT_CALIBRATION[key]!r}, "
+                f"DoorStateConfig default is {getattr(defaults, key)!r}"
+            )
+
+    def test_from_calibration_overrides_defaults(self):
+        config = DoorStateConfig.from_calibration({"confirm_closed_frames": 4})
+        assert config.confirm_closed_frames == 4
+        defaults = DoorStateConfig()
+        for field in fields(DoorStateConfig):
+            if field.name != "confirm_closed_frames":
+                assert getattr(config, field.name) == getattr(defaults, field.name)
+
+    def test_from_calibration_with_empty_mapping_uses_defaults(self):
+        assert DoorStateConfig.from_calibration({}) == DoorStateConfig()
+
+    def test_from_calibration_rejects_stall_frames_below_confirm_runs(self):
+        # stall_frames=2 with default confirm runs (3 closed, 2 open) would
+        # let a commanded door that never moves report STALLED before the
+        # terminal confirmation runs complete.
+        try:
+            DoorStateConfig.from_calibration({"stall_frames": 2})
+        except ValueError as exc:
+            message = str(exc)
+            assert "stall_frames" in message
+            assert "2" in message
+            assert "confirm_closed_frames" in message
+            assert "3" in message
+        else:
+            raise AssertionError("expected ValueError for stall_frames=2")
+
+    def test_from_calibration_rejects_confirm_run_above_stall_frames(self):
+        # The mirror hazard: raising a confirm run above the default
+        # stall_frames=5 misorders the same invariant.
+        try:
+            DoorStateConfig.from_calibration({"confirm_closed_frames": 6})
+        except ValueError as exc:
+            message = str(exc)
+            assert "stall_frames" in message
+            assert "5" in message
+            assert "confirm_closed_frames" in message
+            assert "6" in message
+        else:
+            raise AssertionError("expected ValueError for confirm_closed_frames=6")
