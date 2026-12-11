@@ -5,7 +5,6 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import paho.mqtt.client as mqtt
 import requests
@@ -61,6 +60,23 @@ from .discovery import publish_discovery
 from .motion import MotionTracker, device_id_for_topic, is_motion_topic, parse_motion
 
 
+# Calibration keys that move the position ruler. A change in any of them means
+# positions already measured are not comparable, so the state machine is
+# rebuilt and the estimator window dropped. Keys that do not move the ruler
+# (corridors, updated_at, status_disabled, ...) must not trigger that rebuild:
+# every save stamps updated_at, so comparing the whole mapping would wipe
+# confirmed state on every save.
+_RULER_KEYS = (
+    "y_closed",
+    "y_open",
+    "reference_resolution",
+    "closed_deadband_percent",
+    "open_deadband_percent",
+    "motion_deadband_percent",
+    "position_window",
+)
+
+
 class HomeAssistantMQTTBridge:
     def __init__(
         self,
@@ -100,7 +116,11 @@ class HomeAssistantMQTTBridge:
 
         # Door-state tracking: deadbands come from calibration.json, positions
         # are median-filtered, and one DetectionResult becomes one Observation.
-        self._calibration = load_calibration()
+        # Snapshot, not reference: load_calibration() returns the module cache
+        # and save_calibration() mutates that same object in place, so a stored
+        # reference would already show every save and the change could never
+        # be observed.
+        self._calibration = dict(load_calibration())
         self._state_config = DoorStateConfig.from_calibration(self._calibration)
         self._state_machine = DoorStateMachine(self._state_config)
         self._estimator = PositionEstimator(
@@ -138,12 +158,8 @@ class HomeAssistantMQTTBridge:
         self.client.will_set(AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True)
 
         self.running = False
-        self.last_pct: Optional[int] = None
         self.current_state = "closed"
         self.current_pct = 0
-        self.stationary_count = 10
-        self.commanded_state: Optional[str] = None
-        self.commanded_until = 0.0
 
     def _refresh_calibration(self) -> None:
         """Adopt a changed calibration and drop positions measured under the old one.
@@ -151,14 +167,20 @@ class HomeAssistantMQTTBridge:
         A new calibration moves y_closed/y_open, so everything already in the
         estimator window was measured against a different ruler and must not be
         medianed with new readings. This replaces the smoother.reset() the
-        calibration handlers used to call; comparing the whole mapping means a
-        change in reference_resolution clears the window too.
+        calibration handlers used to call. Only the keys in _RULER_KEYS count:
+        save_calibration() stamps updated_at on every save, so comparing the
+        whole mapping would rebuild the machine (wiping confirmed state, the
+        command window and the miss ladder) on any save at all.
         """
         calibration = load_calibration()
-        if calibration == self._calibration:
+        if {k: calibration.get(k) for k in _RULER_KEYS} == {
+            k: self._calibration.get(k) for k in _RULER_KEYS
+        }:
             return
-        self._calibration = calibration
-        self._state_config = DoorStateConfig.from_calibration(calibration)
+        # Snapshot again: the cache object stays alive and is mutated in place
+        # by the next save.
+        self._calibration = dict(calibration)
+        self._state_config = DoorStateConfig.from_calibration(self._calibration)
         self._state_machine = DoorStateMachine(self._state_config)
         self._estimator.reset()
 
@@ -175,7 +197,6 @@ class HomeAssistantMQTTBridge:
         """
         self.fast_polling_until = max(self.fast_polling_until, time.time() + duration)
         self.fast_polling_source = source
-        self.stationary_count = 0
 
         if source == "motion":
             # Motion detected via Scrypted camera - publish to MQTT for HA automations
@@ -192,7 +213,6 @@ class HomeAssistantMQTTBridge:
             return  # Don't cancel fast polling started by a button press
         self.fast_polling_until = 0.0
         self.fast_polling_source = "none"
-        self.stationary_count = 4
 
         # Reset the web dashboard fast-mode flags so the frontend flips back to IDLE
         if self.enable_web:
@@ -303,10 +323,7 @@ class HomeAssistantMQTTBridge:
 
             # Set commanded state immediately so Home Assistant UI does not snap back during motor startup delay
             if payload in ["OPEN", "OPENING"]:
-                self.commanded_state = "opening"
-                self.commanded_until = time.time() + 5.0
                 self.current_state = "opening"
-                self.stationary_count = 0
                 self._pending_command = Command(
                     kind="open", direction="opening", at=time.monotonic()
                 )
@@ -316,10 +333,7 @@ class HomeAssistantMQTTBridge:
                     GLOBAL_STATE.status = "OPENING"
                     GLOBAL_STATE.broadcast_ws()
             elif payload in ["CLOSE", "CLOSING"]:
-                self.commanded_state = "closing"
-                self.commanded_until = time.time() + 5.0
                 self.current_state = "closing"
-                self.stationary_count = 0
                 self._pending_command = Command(
                     kind="close", direction="closing", at=time.monotonic()
                 )
@@ -329,9 +343,6 @@ class HomeAssistantMQTTBridge:
                     GLOBAL_STATE.status = "CLOSING"
                     GLOBAL_STATE.broadcast_ws()
             elif payload == "STOP":
-                self.commanded_state = None
-                self.commanded_until = 0.0
-                self.stationary_count = 4
                 self._pending_command = Command(kind="stop", at=time.monotonic())
                 self.current_state = (
                     "open"
@@ -480,11 +491,11 @@ class HomeAssistantMQTTBridge:
             else door_state.motion
         )
         # The machine reports its last valid position; None means nothing has
-        # ever been confirmed, so STATE and POSITION stay unpublished rather
-        # than reporting a fabricated 0%.
+        # ever been confirmed under the current machine (including right after
+        # a recalibration swapped it in), so STATE and POSITION stay unpublished
+        # rather than reporting a fabricated 0% or a stale pre-recalibration
+        # position. The poll loop holds both topics back while pct is None.
         pct = door_state.position_pct
-        if pct is None:
-            pct = self.current_pct
 
         if GLOBAL_STATE.status_disabled:
             ha_state = "closed"
@@ -522,8 +533,6 @@ class HomeAssistantMQTTBridge:
                     time.sleep(IDLE_INTERVAL)
                     continue
 
-                self._refresh_calibration()
-
                 res = detect_garage_status(
                     image_input=img_path,
                     annotate=self.publish_camera or self.enable_web,
@@ -551,8 +560,13 @@ class HomeAssistantMQTTBridge:
 
                 # Publish states to MQTT. Held back until the first valid
                 # detection so a cold start cannot tell Home Assistant the door
-                # is closed at 0% on no evidence at all.
-                publish_state = self._seen_valid or GLOBAL_STATE.status_disabled
+                # is closed at 0% on no evidence at all, and while the machine
+                # has no confirmed position (e.g. right after a recalibration
+                # swapped in a fresh one) so no stale pre-ruler position leaks.
+                publish_state = (
+                    (self._seen_valid or GLOBAL_STATE.status_disabled)
+                    and pct is not None
+                )
                 if publish_state:
                     self.client.publish(STATE_TOPIC, payload=ha_state, qos=0, retain=True)
                     self.client.publish(POSITION_TOPIC, payload=str(pct), qos=0, retain=True)
@@ -610,10 +624,11 @@ class HomeAssistantMQTTBridge:
 
                 # Console log
                 bar_len = 20
-                filled = int(bar_len * (pct / 100.0))
+                filled = int(bar_len * ((pct if pct is not None else 0) / 100.0))
                 bar = "#" * filled + "-" * (bar_len - filled)
+                pos_label = "?" if pct is None else f"{pct}"
                 print(
-                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pct:>3}% [{bar}] | Motion: {motion:<10} | Mode: {mode_str:<13} | Conf: {conf:.0f}% | Inf: {inf_ms:.1f}ms",
+                    f"[{t_now}] HA State: {ha_state:<8} | Pos: {pos_label:>3}% [{bar}] | Motion: {motion:<10} | Mode: {mode_str:<13} | Conf: {conf:.0f}% | Inf: {inf_ms:.1f}ms",
                     flush=True,
                 )
 

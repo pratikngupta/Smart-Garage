@@ -1,20 +1,28 @@
 # tests/test_bridge_controls.py
+import json
+import os
+import tempfile
+from pathlib import Path
 from unittest import TestCase, mock
 
 from backend.mqtt import bridge as bridge_module
 from backend.mqtt.bridge import HomeAssistantMQTTBridge
 from backend.mqtt.config import (
+    ATTRIBUTES_TOPIC,
     AVAILABILITY_TOPIC,
     CALIBRATE_CLOSED_TOPIC,
     CALIBRATE_OPEN_TOPIC,
     COMMAND_TOPIC,
+    POSITION_TOPIC,
     SCAN_TOPIC,
     SCRYPTED_MOTION_TOPICS,
+    STATE_TOPIC,
     STATUS_DISABLED_SET_TOPIC,
     STATUS_DISABLED_STATE_TOPIC,
     TRIGGER_TOPIC,
 )
 from backend.state import GLOBAL_STATE
+from backend.vision import detector
 from backend.vision.door_state import DoorState
 
 
@@ -38,8 +46,17 @@ class FakeMessage:
         self.payload = payload.encode()
 
 
-def _detection(valid: bool, open_percent):
-    """A detect_garage_status result carrying only the keys the bridge reads."""
+def _detection(valid: bool, open_percent: int | None = None):
+    """A detect_garage_status result carrying only the keys the bridge reads.
+
+    The detector computes open_percent only inside its valid branch
+    (detector.py), so a valid result always carries one and an invalid
+    result never does; the assert keeps the fixture from manufacturing the
+    unreachable valid=True/open_percent=None combination.
+    """
+    assert not valid or open_percent is not None, (
+        "the detector only produces open_percent for valid detections"
+    )
     return {
         "valid": valid,
         "open_percent": open_percent,
@@ -132,22 +149,121 @@ class BridgeDoorStateIntegrationTests(TestCase):
             bridge._state_machine, "update", return_value=_open_door_state()
         ) as update:
             bridge._estimator.push(40)
-            bridge._track_frame(_detection(valid=False, open_percent=None))
+            bridge._track_frame(_detection(valid=False))
         observation = update.call_args.args[0]
         assert observation.valid is False
         assert observation.position_pct == 40
 
-    def test_resolution_change_resets_position_history(self):
-        """A new calibration clears the window so old readings are not medianed in."""
-        bridge = self._bridge()
+    def _bridge_with_temp_calibration(self):
+        """Build a bridge against a temp calibration.json, cache reset both ways.
+
+        The detector's module cache is global: it is cleared before the
+        bridge loads the temp file and again on cleanup so no other suite
+        inherits our temp cache or sees anyone else's.
+        """
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        calib_file = Path(tmp.name) / "calibration.json"
+        calib_file.write_text(json.dumps({"y_closed": 796, "y_open": 240}))
+        env_patch = mock.patch.dict(os.environ, {"CALIBRATION_FILE": str(calib_file)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        def reset_detector_cache():
+            detector._CALIBRATION_CACHE.clear()
+            detector._CALIBRATION_MTIME = 0.0
+
+        reset_detector_cache()
+        self.addCleanup(reset_detector_cache)
+
+        bridge = HomeAssistantMQTTBridge(enable_web=False)
+        bridge.client = FakeMQTTClient()
+        return bridge
+
+    def test_in_place_save_that_moves_the_ruler_resets_position_history(self):
+        """A real save mutates the cached dict in place; the bridge must still notice.
+
+        load_calibration() returns the module cache by reference and
+        save_calibration() mutates that same object, so a bridge that stored
+        the reference instead of a snapshot would compare an object to itself
+        and never rebuild. Against reference-storing code this test fails on
+        both assertions: the stale 50 survives the next median, and the
+        machine is never swapped.
+        """
+        bridge = self._bridge_with_temp_calibration()
         assert bridge._estimator.push(50) == 50
-        recalibrated = dict(bridge._calibration, reference_resolution=[1280, 720])
-        with mock.patch.object(
-            bridge_module, "load_calibration", return_value=recalibrated
-        ):
-            bridge._track_frame(_detection(valid=True, open_percent=None))
-        # Window cleared: the stale 50 must not survive into the next median.
+        machine_before = bridge._state_machine
+        # The real save path: mutates the cached mapping in place and rebinds
+        # the cache to the same mutated object.
+        detector.save_calibration({"y_closed": 800})
+        bridge._refresh_calibration()
+        # Ruler moved: the stale 50 must not survive into the next median.
         assert bridge._estimator.push(None) is None
+        assert bridge._state_machine is not machine_before
+
+    def test_in_place_save_that_leaves_the_ruler_alone_keeps_state(self):
+        """Any save stamps updated_at; that alone must not rebuild the machine.
+
+        save_calibration() stamps updated_at on every save and
+        handle_status_disabled writes calibration itself, so comparing the
+        whole mapping would wipe confirmed state, the command window and the
+        miss ladder on every save. Only the keys in _RULER_KEYS move the
+        ruler. This fails against a snapshot fix that still compares the
+        whole mapping.
+        """
+        bridge = self._bridge_with_temp_calibration()
+        assert bridge._estimator.push(50) == 50
+        machine_before = bridge._state_machine
+        detector.save_calibration({"status_disabled": True})
+        bridge._refresh_calibration()
+        assert bridge._state_machine is machine_before
+        assert bridge._estimator.push(None) == 50
+
+    def test_cold_start_publishes_nothing_until_the_first_valid_detection(self):
+        """The cold-start gate holds, and stale/degraded reach the attributes.
+
+        Drives the real poll loop with one invalid frame then one valid
+        frame: no STATE or POSITION may reach the client before the valid
+        detection, and the ATTRIBUTES payload must carry the machine's
+        stale/degraded flags.
+        """
+        bridge = HomeAssistantMQTTBridge(enable_web=False, publish_camera=False)
+        bridge.client = FakeMQTTClient()
+        detections = iter(
+            [_detection(valid=False), _detection(valid=True, open_percent=42)]
+        )
+        frames = [0]
+
+        def fake_wait(timeout=None):
+            frames[0] += 1
+            if frames[0] >= 2:
+                bridge.running = False
+
+        previous_disabled = GLOBAL_STATE.status_disabled
+        GLOBAL_STATE.status_disabled = False
+        try:
+            with mock.patch.object(
+                bridge_module, "take_snapshot", return_value="snapshots/ha_live.jpg"
+            ), mock.patch.object(
+                bridge_module,
+                "detect_garage_status",
+                side_effect=lambda **kwargs: next(detections),
+            ), mock.patch.object(
+                bridge.wake_event, "wait", side_effect=fake_wait
+            ):
+                bridge.run()
+        finally:
+            GLOBAL_STATE.status_disabled = previous_disabled
+
+        state_pubs = [p for t, p in bridge.client.published if t == STATE_TOPIC]
+        position_pubs = [p for t, p in bridge.client.published if t == POSITION_TOPIC]
+        # Only the valid frame published: the invalid cold-start frame was
+        # held back instead of fabricating closed at 0%.
+        assert len(state_pubs) == 1
+        assert position_pubs == ["42"]
+        attrs = json.loads(dict(bridge.client.published)[ATTRIBUTES_TOPIC])
+        assert "stale" in attrs and "degraded" in attrs
+        assert attrs["stale"] is False and attrs["degraded"] is False
 
     def test_status_disabled_still_overrides(self):
         """The disabled override applies after the state machine, not before."""
