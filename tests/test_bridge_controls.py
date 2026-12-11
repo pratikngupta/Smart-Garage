@@ -749,3 +749,25 @@ class DeadCameraAvailabilityTests(TestCase):
             "online",
         ]
         assert bridge._consecutive_snapshot_failures == 0
+
+    def test_recovery_with_existing_evidence_brings_the_cover_back_online(self):
+        """A healthy camera that fails up to the limit then recovers goes online.
+
+        This is the sequence a healthy camera actually runs: a valid detection
+        on the opening frame sets _seen_valid before any failure begins, so the
+        counter's recovery publish -- which keys on evidence, not on the
+        counter -- is "online". The trailing "online" is the ordinary per-frame
+        publish of that same recovery frame. The False-side sibling test above
+        pins the cold-start case; this one pins the path that runs in the field.
+        """
+        limit = bridge_module.SNAPSHOT_FAILURE_LIMIT
+        bridge = self._bridge_over_snapshot_outcomes(
+            ["ok"] + ["fail"] * limit + ["ok"]
+        )
+        assert self._loop_availability_publishes(bridge) == [
+            "online",
+            "offline",
+            "online",
+            "online",
+        ]
+        assert bridge._consecutive_snapshot_failures == 0
