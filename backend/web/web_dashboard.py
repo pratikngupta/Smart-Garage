@@ -230,6 +230,7 @@ def capture_closed_endpoint():
             "door_frame_left": max(50, cx - int(tag_w * 8.0)),
             "door_frame_right": min(w_img - 50, cx + int(tag_w * 8.0)),
             "door_frame_floor": min(h_img - 20, cy + int(tag_w * 1.5)),
+            "marker_width_px": tag_w,
         }
         new_calib = save_calibration(updates)
 

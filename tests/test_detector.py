@@ -71,8 +71,9 @@ class CheckPlausibilityTests(unittest.TestCase):
         assert reason == "implausible_size"
 
     def test_missing_marker_width_skips_size_check(self):
-        # marker_width_px is not written until calibration captures it (Task 12);
-        # without it the size check must be skipped, not failed.
+        # This hand-built fixture omits marker_width_px; real CLOSED
+        # calibration records it. When the key is absent the size check must
+        # be skipped, not failed.
         assert "marker_width_px" not in CALIB
         ok, reason = check_plausibility(detection(box=(900, 270, 400, 60)), CALIB, 1.0, 1.0)
         assert ok is True
@@ -171,6 +172,98 @@ class _FakeFrame:
     shape = (1296, 2304, 3)
 
 
+def import_web_dashboard():
+    """Import backend.web.web_dashboard, standing in for the absent web stack.
+
+    The dashboard module constructs its FastAPI app and registers every route
+    at import time, so without fastapi/uvicorn the import fails before any
+    handler is reachable. The stand-ins are installed only when the real
+    packages are missing, and the route decorators return the decorated
+    function so the handler under test stays a plain module attribute.
+    """
+    import importlib.util
+    import sys
+    import types
+
+    # find_spec probes availability without importing, so the web stack is
+    # only stubbed when it is genuinely absent from the interpreter.
+    if importlib.util.find_spec("fastapi") and importlib.util.find_spec("uvicorn"):
+        from backend.web import web_dashboard
+
+        return web_dashboard
+
+    def _route(*a, **k):
+        def deco(fn):
+            return fn
+
+        return deco
+
+    class _App:
+        get = post = put = delete = websocket = _route
+
+        def mount(self, *a, **k):
+            pass
+
+        def add_middleware(self, *a, **k):
+            pass
+
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return lambda *a, **k: None
+
+    class Request:
+        pass
+
+    class WebSocket:
+        pass
+
+    class WebSocketDisconnect(Exception):
+        pass
+
+    class JSONResponse:
+        def __init__(self, status_code=200, content=None, **k):
+            self.status_code = status_code
+            self.content = content
+
+    def _stub_module(name, **members):
+        """A real ModuleType whose members are loaded from a mapping."""
+        mod = types.ModuleType(name)
+        mod.__dict__.update(members)
+        return mod
+
+    responses_mod = _stub_module(
+        "fastapi.responses",
+        JSONResponse=JSONResponse,
+        Response=JSONResponse,
+        FileResponse=JSONResponse,
+    )
+    staticfiles_mod = _stub_module(
+        "fastapi.staticfiles", StaticFiles=lambda *a, **k: None
+    )
+    fastapi_mod = _stub_module(
+        "fastapi",
+        FastAPI=lambda *a, **k: _App(),
+        Request=Request,
+        WebSocket=WebSocket,
+        WebSocketDisconnect=WebSocketDisconnect,
+        responses=responses_mod,
+        staticfiles=staticfiles_mod,
+    )
+    uvicorn_mod = _stub_module(
+        "uvicorn", Server=type("Server", (), {}), Config=type("Config", (), {})
+    )
+
+    sys.modules["fastapi"] = fastapi_mod
+    sys.modules["fastapi.responses"] = responses_mod
+    sys.modules["fastapi.staticfiles"] = staticfiles_mod
+    sys.modules["uvicorn"] = uvicorn_mod
+
+    from backend.web import web_dashboard
+
+    return web_dashboard
+
+
 class _RecordingClient:
     """MQTT client stand-in that captures published payloads."""
 
@@ -250,6 +343,35 @@ class CalibrationRecordsMarkerWidthTests(unittest.TestCase):
         assert len(saved) == 1, f"handler did not reach save_calibration: {saved}"
         assert client.published, "handler published no result"
         assert json.loads(client.published[0][1])["success"] is True, client.published
+        assert saved[0]["marker_width_px"] == self.MARKER["width"]
+
+    def test_dashboard_capture_closed_records_marker_width(self):
+        """backend/web/web_dashboard.py capture-closed records the marker width."""
+        web = import_web_dashboard()
+
+        saved = []
+        fake_cv2 = mock.Mock()
+        fake_cv2.imread.return_value = _FakeFrame()
+
+        with mock.patch.object(
+            web, "take_snapshot", return_value="snap.jpg"
+        ), mock.patch.object(
+            web, "cv2", fake_cv2
+        ), mock.patch.object(
+            web, "find_aruco_marker", return_value=dict(self.MARKER)
+        ), mock.patch.object(
+            web, "save_calibration", side_effect=lambda u: saved.append(u)
+        ), mock.patch.object(
+            web, "detect_garage_status", return_value={}
+        ), mock.patch.object(
+            web, "GLOBAL_STATE", mock.Mock()
+        ):
+            result = web.capture_closed_endpoint()
+
+        # capture_closed_endpoint swallows every exception into a JSONResponse,
+        # so a broken stub would otherwise hide behind an empty `saved`.
+        assert result["success"] is True, result
+        assert len(saved) == 1, f"handler did not reach save_calibration: {saved}"
         assert saved[0]["marker_width_px"] == self.MARKER["width"]
 
 
