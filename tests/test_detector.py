@@ -1,4 +1,5 @@
 # tests/test_detector.py
+import json
 import unittest
 from unittest import mock
 
@@ -162,6 +163,94 @@ class DetectGarageStatusTests(unittest.TestCase):
         assert result["valid"] is False
         assert result["rejection_reason"] == "out_of_travel"
         assert result["open_percent"] is None
+
+
+class _FakeFrame:
+    """Minimal ndarray stand-in: both CLOSED calibrators read only img.shape[:2]."""
+
+    shape = (1296, 2304, 3)
+
+
+class _RecordingClient:
+    """MQTT client stand-in that captures published payloads."""
+
+    def __init__(self):
+        self.published = []
+
+    def publish(self, topic, payload, qos=0):
+        self.published.append((topic, payload))
+
+
+class CalibrationRecordsMarkerWidthTests(unittest.TestCase):
+    """Both CLOSED calibrators must record the detected marker width.
+
+    detector.check_plausibility compares each detection box width against
+    calib["marker_width_px"] to reject implausible_size, but nothing wrote
+    that key, so the check was dead: the key stayed None and the branch was
+    skipped for every detection. These tests exercise the real dict
+    construction in each CLOSED path and assert on what is handed to
+    save_calibration, not on a dict literal.
+
+    The OPEN paths are deliberately excluded: a width measured at a different
+    point in the door's travel is the wrong reference for this check.
+    """
+
+    MARKER = {
+        "id": 0,
+        "center_x": 900,
+        "center_y": 450,
+        "width": 200,
+        "height": 200,
+    }
+
+    def test_script_calibrate_closed_records_marker_width(self):
+        """backend/scripts/calibrate.py CLOSED path records the marker width."""
+        from backend.scripts import calibrate
+
+        saved = []
+        with mock.patch.object(
+            calibrate, "capture_frame", return_value=(_FakeFrame(), "snap.jpg")
+        ), mock.patch.object(
+            calibrate, "locate_marker", return_value=dict(self.MARKER)
+        ), mock.patch.object(
+            calibrate, "save_calibration", side_effect=lambda u: saved.append(u)
+        ):
+            calibrate.calibrate_closed()
+
+        # save_calibration must have run at all: without this the assertions
+        # below would pass vacuously on an empty list.
+        assert len(saved) == 1, f"expected one save_calibration call, got {saved}"
+        assert saved[0]["marker_width_px"] == self.MARKER["width"]
+        # Unconditional, unlike tag_panel which is only added when requested.
+        assert "tag_panel" not in saved[0]
+
+    def test_mqtt_calibrate_closed_records_marker_width(self):
+        """backend/mqtt/calibration.py CLOSED path records the marker width."""
+        from backend.mqtt import calibration
+
+        saved = []
+        client = _RecordingClient()
+        fake_cv2 = mock.Mock()
+        fake_cv2.imread.return_value = _FakeFrame()
+
+        with mock.patch.object(
+            calibration, "take_snapshot", return_value="snap.jpg"
+        ), mock.patch.object(
+            calibration, "cv2", fake_cv2
+        ), mock.patch.object(
+            calibration, "find_aruco_marker", return_value=dict(self.MARKER)
+        ), mock.patch.object(
+            calibration, "save_calibration", side_effect=lambda u: saved.append(u)
+        ):
+            calibration.calibrate_closed(client, "http://hook", mock.Mock())
+
+        # calibrate_closed wraps its whole body in `except Exception` and
+        # reports failure over MQTT, so a broken stub here would otherwise be
+        # swallowed and this test would pass for the wrong reason.
+        assert len(saved) == 1, f"handler did not reach save_calibration: {saved}"
+        assert client.published, "handler published no result"
+        assert json.loads(client.published[0][1])["success"] is True, client.published
+        assert saved[0]["marker_width_px"] == self.MARKER["width"]
 
 
 class DetectionSmootherHoldTests(unittest.TestCase):

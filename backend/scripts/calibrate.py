@@ -144,6 +144,7 @@ def calibrate_closed(
         "door_frame_left": door_left,
         "door_frame_right": door_right,
         "door_frame_floor": y_floor,
+        "marker_width_px": tag_w,
     }
     if panel:
         updates["tag_panel"] = panel
