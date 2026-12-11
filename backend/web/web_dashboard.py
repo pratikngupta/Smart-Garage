@@ -23,7 +23,6 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from backend.vision.detector import (
-    DetectionSmoother,
     detect_garage_status,
     find_aruco_marker,
     load_calibration,
@@ -32,9 +31,6 @@ from backend.vision.detector import (
 from backend.mqtt.config import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, IDLE_INTERVAL, MOVING_INTERVAL, is_fast_mode
 from backend.state import GLOBAL_STATE, generate_standby_frame
 from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
-
-
-_SMOOTHER = DetectionSmoother(miss_threshold=4)
 
 
 @asynccontextmanager
@@ -88,7 +84,7 @@ def scan_endpoint():
     """Forces an immediate camera snapshot capture and detection run."""
     try:
         img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
-        res = _SMOOTHER.run(
+        res = detect_garage_status(
             img_path,
             annotate=True,
             output_annotated_path="snapshots/ha_latest_annotated.jpg",
@@ -238,7 +234,7 @@ def capture_closed_endpoint():
         new_calib = save_calibration(updates)
 
         # Trigger re-scan with new calibration
-        res = _SMOOTHER.run(img_path, annotate=True, output_annotated_path="snapshots/ha_latest_annotated.jpg")
+        res = detect_garage_status(img_path, annotate=True, output_annotated_path="snapshots/ha_latest_annotated.jpg")
         annotated_file = Path("snapshots/ha_latest_annotated.jpg")
         img_bytes = annotated_file.read_bytes() if annotated_file.exists() else None
         GLOBAL_STATE.update(res, motion="calibrated_closed", jpeg_bytes=img_bytes)
@@ -270,7 +266,7 @@ def capture_open_endpoint():
         }
         new_calib = save_calibration(updates)
 
-        res = _SMOOTHER.run(img_path, annotate=True, output_annotated_path="snapshots/ha_latest_annotated.jpg")
+        res = detect_garage_status(img_path, annotate=True, output_annotated_path="snapshots/ha_latest_annotated.jpg")
         annotated_file = Path("snapshots/ha_latest_annotated.jpg")
         img_bytes = annotated_file.read_bytes() if annotated_file.exists() else None
         GLOBAL_STATE.update(res, motion="calibrated_open", jpeg_bytes=img_bytes)
@@ -346,7 +342,7 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
                 custom_filename="ha_live.jpg",
                 timeout=5,
             )
-            res = _SMOOTHER.run(
+            res = detect_garage_status(
                 img_path,
                 annotate=True,
                 output_annotated_path=temp_annotated,
@@ -376,8 +372,8 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
                 poll_interval=sleep_time,
                 polling_mode="moving" if is_fast else "idle",
             )
-        except Exception:
-            _SMOOTHER.reset()
+        except Exception as e:
+            print(f"[!] Error during web polling cycle: {e}", file=sys.stderr)
 
         is_fast = is_fast_mode(time.time(), GLOBAL_STATE.fast_polling_until, motion if motion != "stationary" else GLOBAL_STATE.motion, GLOBAL_STATE.polling_mode)
         sleep_time = moving_interval if is_fast else idle_interval

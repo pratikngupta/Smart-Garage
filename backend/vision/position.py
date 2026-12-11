@@ -25,6 +25,11 @@ class PositionEstimator:
         """Record one observation and return the median of the valid window.
 
         Returns None when no valid position has been seen yet.
+
+        The returned median has no age bound: a permanently blind camera keeps
+        yielding the last window's median. Callers must apply their own
+        give-up policy (as DetectionSmoother.miss_threshold did) rather than
+        trusting an indefinitely held estimate.
         """
         if position_pct is not None:
             self._window.append(position_pct)

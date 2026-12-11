@@ -4,13 +4,17 @@ import sys
 
 import cv2
 
+from backend.vision.detector import (
+    find_aruco_marker,
+    load_calibration,
+    save_calibration,
+)
 from backend.vision.snapshot import take_snapshot
 
 from .config import CALIBRATE_RESULT_TOPIC
-from backend.vision.detector import find_aruco_marker, load_calibration, save_calibration
 
 
-def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
+def calibrate_closed(client, webhook_url: str, wake_event) -> None:
     """Captures frame, detects ArUco marker, updates closed baseline and corridor."""
     try:
         img_path = take_snapshot(
@@ -62,7 +66,6 @@ def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
             "door_frame_floor": min(h_img - 20, cy + int(tag_w * 1.5)),
         }
         save_calibration(updates)
-        smoother.reset()
         print(f"[✓] Calibrated CLOSED baseline at Y={cy}px (corridor X: {x_min}-{x_max})", flush=True)
 
         client.publish(
@@ -80,7 +83,7 @@ def calibrate_closed(client, smoother, webhook_url: str, wake_event) -> None:
         )
 
 
-def calibrate_open(client, smoother, webhook_url: str, wake_event) -> None:
+def calibrate_open(client, webhook_url: str, wake_event) -> None:
     """Captures frame, detects ArUco marker or calculates ceiling limit, updates open baseline."""
     try:
         img_path = take_snapshot(
@@ -105,7 +108,6 @@ def calibrate_open(client, smoother, webhook_url: str, wake_event) -> None:
             "door_frame_header": y_open,
         }
         save_calibration(updates)
-        smoother.reset()
         print(f"[✓] Calibrated OPEN limit at Y={y_open}px (travel: {y_closed - y_open}px)", flush=True)
 
         client.publish(

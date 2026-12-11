@@ -11,7 +11,14 @@ import paho.mqtt.client as mqtt
 import requests
 
 from backend.state import GLOBAL_STATE
-from backend.vision.detector import DetectionSmoother, save_calibration
+from backend.vision.detector import detect_garage_status, load_calibration, save_calibration
+from backend.vision.door_state import (
+    Command,
+    DoorStateMachine,
+    DoorStateConfig,
+    Observation,
+)
+from backend.vision.position import PositionEstimator
 from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
 
 from . import calibration as cal
@@ -89,8 +96,22 @@ class HomeAssistantMQTTBridge:
         self.fast_polling_until = 0.0
         self.fast_polling_source = "none"  # "motion" | "button" | "none"
         self.wake_event = threading.Event()
-        self._smoother = DetectionSmoother(miss_threshold=4)
         self._motion = MotionTracker(SCRYPTED_MOTION_DEVICE_IDS)
+
+        # Door-state tracking: deadbands come from calibration.json, positions
+        # are median-filtered, and one DetectionResult becomes one Observation.
+        self._calibration = load_calibration()
+        self._state_config = DoorStateConfig.from_calibration(self._calibration)
+        self._state_machine = DoorStateMachine(self._state_config)
+        self._estimator = PositionEstimator(
+            window=self._calibration.get("position_window", 5)
+        )
+        # Operator intent waiting to be handed to the state machine; the poll
+        # loop consumes and clears it each frame.
+        self._pending_command: Command | None = None
+        # Cold start has no position to report yet: publishing before the first
+        # valid detection would fabricate "closed" at 0%.
+        self._seen_valid = False
 
         # Set configured polling frequencies on GLOBAL_STATE for web dashboard
         GLOBAL_STATE.poll_interval_idle = IDLE_INTERVAL
@@ -123,6 +144,23 @@ class HomeAssistantMQTTBridge:
         self.stationary_count = 10
         self.commanded_state: Optional[str] = None
         self.commanded_until = 0.0
+
+    def _refresh_calibration(self) -> None:
+        """Adopt a changed calibration and drop positions measured under the old one.
+
+        A new calibration moves y_closed/y_open, so everything already in the
+        estimator window was measured against a different ruler and must not be
+        medianed with new readings. This replaces the smoother.reset() the
+        calibration handlers used to call; comparing the whole mapping means a
+        change in reference_resolution clears the window too.
+        """
+        calibration = load_calibration()
+        if calibration == self._calibration:
+            return
+        self._calibration = calibration
+        self._state_config = DoorStateConfig.from_calibration(calibration)
+        self._state_machine = DoorStateMachine(self._state_config)
+        self._estimator.reset()
 
     # ------------------------------------------------------------------
     # Fast polling mode control
@@ -246,12 +284,12 @@ class HomeAssistantMQTTBridge:
 
             if topic == CALIBRATE_CLOSED_TOPIC:
                 print("[*] Calibrate CLOSED triggered via MQTT.", flush=True)
-                cal.calibrate_closed(self.client, self._smoother, self.webhook_url, self.wake_event)
+                cal.calibrate_closed(self.client, self.webhook_url, self.wake_event)
                 return
 
             if topic == CALIBRATE_OPEN_TOPIC:
                 print("[*] Calibrate OPEN triggered via MQTT.", flush=True)
-                cal.calibrate_open(self.client, self._smoother, self.webhook_url, self.wake_event)
+                cal.calibrate_open(self.client, self.webhook_url, self.wake_event)
                 return
 
             if topic == STATUS_DISABLED_SET_TOPIC:
@@ -269,6 +307,9 @@ class HomeAssistantMQTTBridge:
                 self.commanded_until = time.time() + 5.0
                 self.current_state = "opening"
                 self.stationary_count = 0
+                self._pending_command = Command(
+                    kind="open", direction="opening", at=time.monotonic()
+                )
                 self.client.publish(STATE_TOPIC, payload="opening", qos=0, retain=True)
                 if self.enable_web:
                     GLOBAL_STATE.motion = "opening"
@@ -279,6 +320,9 @@ class HomeAssistantMQTTBridge:
                 self.commanded_until = time.time() + 5.0
                 self.current_state = "closing"
                 self.stationary_count = 0
+                self._pending_command = Command(
+                    kind="close", direction="closing", at=time.monotonic()
+                )
                 self.client.publish(STATE_TOPIC, payload="closing", qos=0, retain=True)
                 if self.enable_web:
                     GLOBAL_STATE.motion = "closing"
@@ -288,7 +332,12 @@ class HomeAssistantMQTTBridge:
                 self.commanded_state = None
                 self.commanded_until = 0.0
                 self.stationary_count = 4
-                self.current_state = "open" if self.current_pct > 3 else "closed"
+                self._pending_command = Command(kind="stop", at=time.monotonic())
+                self.current_state = (
+                    "open"
+                    if self.current_pct > self._state_config.closed_deadband_percent
+                    else "closed"
+                )
 
             if topic == COMMAND_TOPIC:
                 if payload == "OPEN":
@@ -305,6 +354,7 @@ class HomeAssistantMQTTBridge:
                     if self.current_state in ["opening", "closing"]:
                         self.trigger_garage_button()
             elif "trigger" in topic:
+                self._pending_command = Command(kind="trigger", at=time.monotonic())
                 print(f"[*] Button trigger notification received on {topic}. Fast tracking active.", flush=True)
         except Exception as e:
             print(f"Error processing command {msg.payload}: {e}", file=sys.stderr)
@@ -387,6 +437,61 @@ class HomeAssistantMQTTBridge:
     # Main tracking loop
     # ------------------------------------------------------------------
 
+    def _track_frame(self, res: dict):
+        """Advance the door state machine by one detection result.
+
+        ``valid`` comes from the detector's own plausibility gate, never from
+        whether the estimator returned a number: PositionEstimator holds its
+        window median indefinitely by design, so a permanently blind camera
+        must arrive here as a miss or _handle_miss can never fire.
+        """
+        self._refresh_calibration()
+
+        valid = bool(res.get("valid", False))
+        self._seen_valid = self._seen_valid or valid
+
+        command = self._pending_command
+        self._pending_command = None
+        door_state = self._state_machine.update(
+            Observation(
+                valid=valid,
+                position_pct=self._estimator.push(res["open_percent"]),
+                camera_ok=True,
+                now=time.monotonic(),
+            ),
+            command,
+        )
+        if door_state.position_pct is not None:
+            self.current_pct = door_state.position_pct
+        return door_state
+
+    def _resolve_publish(self, door_state):
+        """Map a DoorState onto the values that actually go on the wire.
+
+        The status_disabled override is applied last, after the state machine,
+        so a disabled door reports closed at 0% whatever the machine decided.
+        """
+        ha_state = door_state.ha_state or "unknown"
+        # Keep the vocabulary the dashboard and HA automations already expect:
+        # the machine's "still" and "stalled" both mean nothing is moving.
+        motion = (
+            "stationary"
+            if door_state.motion in ("still", "stalled")
+            else door_state.motion
+        )
+        # The machine reports its last valid position; None means nothing has
+        # ever been confirmed, so STATE and POSITION stay unpublished rather
+        # than reporting a fabricated 0%.
+        pct = door_state.position_pct
+        if pct is None:
+            pct = self.current_pct
+
+        if GLOBAL_STATE.status_disabled:
+            ha_state = "closed"
+            pct = 0
+            motion = "disabled"
+        return ha_state, pct, motion
+
     def run(self):
         self.running = True
         print("\nStarting door tracking loop for Home Assistant...", flush=True)
@@ -411,142 +516,46 @@ class HomeAssistantMQTTBridge:
                     )
                 except Exception as err:
                     print(f"[{t_now}] Camera snapshot error: {err}", file=sys.stderr)
-                    self._smoother.reset()  # stale held-state would be misleading after a gap
+                    # A gap invalidates the median window: positions measured
+                    # before it are not comparable to positions after it.
+                    self._estimator.reset()
                     time.sleep(IDLE_INTERVAL)
                     continue
 
-                res = self._smoother.run(
+                self._refresh_calibration()
+
+                res = detect_garage_status(
                     image_input=img_path,
                     annotate=self.publish_camera or self.enable_web,
                     output_annotated_path=temp_annotated if (self.publish_camera or self.enable_web) else None,
                 )
-
-                pct = res["open_percent"]
-                if pct is None:
-                    # Invalid detection (miss or plausibility rejection):
-                    # hold the last seen position so None never reaches the
-                    # hysteresis arithmetic below or the MQTT payloads.
-                    # Staleness is signalled in the attributes published
-                    # below via "valid" and "status" (tag_detected alone is
-                    # not enough: it stays True for a rejected detection).
-                    pct = self.last_pct if self.last_pct is not None else self.current_pct
                 conf = res["confidence"] * 100
                 inf_ms = res["inference_ms"]
-                self.current_pct = pct
 
-                # Determine dynamic motion state with jitter deadband and directional hysteresis
-                if self.last_pct is None:
-                    motion = "stationary"
-                    ha_state = "closed" if pct <= 3 else "open"
-                    self.stationary_count = 10
-                else:
-                    diff = pct - self.last_pct
-
-                    # 1. Terminal boundaries (reached floor or ceiling)
-                    if pct <= 3 and self.current_state != "opening" and self.commanded_state != "opening":
-                        motion = "stationary"
-                        ha_state = "closed"
-                        self.stationary_count = min(self.stationary_count + 1, 100)
-                        self.commanded_state = None
-                        if self.stationary_count >= 3:
-                            self.fast_polling_until = 0.0  # Confirmed closed at floor; return to IDLE mode
-                            self.fast_polling_source = "none"
-                    elif pct >= 95 and self.current_state != "closing" and self.commanded_state != "closing":
-                        motion = "stationary"
-                        ha_state = "open"
-                        self.stationary_count = min(self.stationary_count + 1, 100)
-                        self.commanded_state = None
-                        if self.stationary_count >= 3:
-                            self.fast_polling_until = 0.0  # Confirmed open at ceiling; return to IDLE mode
-                            self.fast_polling_source = "none"
-
-                    # 2. Command hold during motor startup delay
-                    elif self.commanded_state and time.time() < self.commanded_until:
-                        motion = self.commanded_state
-                        ha_state = self.commanded_state
-                        self.stationary_count = 0
-
-                    # 3. In-flight directional hysteresis (prevents single-frame jitter from flipping state)
-                    elif self.current_state == "closing":
-                        if diff > 1:
-                            # Reversal detected: door was commanded or tripped to open
-                            motion = "opening"
-                            ha_state = "opening"
-                            self.stationary_count = 0
-                        elif diff < 0:
-                            # Actively moving downward
-                            motion = "closing"
-                            ha_state = "closing"
-                            self.stationary_count = 0
-                        else:
-                            # Diff >= 0 (paused or minor sensor jitter): hold closing state
-                            self.stationary_count += 1
-                            if self.stationary_count < 4:
-                                motion = "closing"
-                                ha_state = "closing"
-                            else:
-                                # Truly stopped mid-travel for >= 4 frames (~3.2s)
-                                motion = "stationary"
-                                ha_state = "open"
-
-                    elif self.current_state == "opening":
-                        if diff < -1:
-                            # Reversal detected: door was commanded or tripped to close
-                            motion = "closing"
-                            ha_state = "closing"
-                            self.stationary_count = 0
-                        elif diff > 0:
-                            # Actively moving upward
-                            motion = "opening"
-                            ha_state = "opening"
-                            self.stationary_count = 0
-                        else:
-                            # Diff <= 0 (paused or minor sensor jitter): hold opening state
-                            self.stationary_count += 1
-                            if self.stationary_count < 4:
-                                motion = "opening"
-                                ha_state = "opening"
-                            else:
-                                # Truly stopped mid-travel for >= 4 frames (~3.2s)
-                                motion = "stationary"
-                                ha_state = "open"
-
-                    # 4. Stationary at rest: deadband of +/-1 to prevent idle noise triggers
-                    else:
-                        if diff > 1:
-                            motion = "opening"
-                            ha_state = "opening"
-                            self.stationary_count = 0
-                        elif diff < -1:
-                            motion = "closing"
-                            ha_state = "closing"
-                            self.stationary_count = 0
-                        else:
-                            motion = "stationary"
-                            self.stationary_count += 1
-                            ha_state = "closed" if pct <= 3 else "open"
-
-                # If door status is disabled (e.g. dawn false trigger override), lock state to closed
-                if GLOBAL_STATE.status_disabled:
-                    ha_state = "closed"
-                    pct = 0
-                    motion = "disabled"
-
-                self.last_pct = pct
+                door_state = self._track_frame(res)
+                ha_state, pct, motion = self._resolve_publish(door_state)
                 self.current_state = ha_state
+
+                if door_state.confirmed and door_state.state in ("CLOSED", "OPEN"):
+                    # Terminal confirmed: the door has settled, go back to IDLE.
+                    self.fast_polling_until = 0.0
+                    self.fast_polling_source = "none"
 
                 # Check if in fast MOVING mode (due to motion, or recently pressed button)
                 is_fast_mode = (
                     (time.time() < self.fast_polling_until)
                     or (motion != "stationary")
-                    or (self.stationary_count < 4)
                 )
                 sleep_time = MOVING_INTERVAL if is_fast_mode else IDLE_INTERVAL
                 mode_str = f"MOVING ({sleep_time:.1f}s)" if is_fast_mode else f"IDLE ({sleep_time:.1f}s)"
 
-                # Publish states to MQTT
-                self.client.publish(STATE_TOPIC, payload=ha_state, qos=0, retain=True)
-                self.client.publish(POSITION_TOPIC, payload=str(pct), qos=0, retain=True)
+                # Publish states to MQTT. Held back until the first valid
+                # detection so a cold start cannot tell Home Assistant the door
+                # is closed at 0% on no evidence at all.
+                publish_state = self._seen_valid or GLOBAL_STATE.status_disabled
+                if publish_state:
+                    self.client.publish(STATE_TOPIC, payload=ha_state, qos=0, retain=True)
+                    self.client.publish(POSITION_TOPIC, payload=str(pct), qos=0, retain=True)
                 self.client.publish(CONFIDENCE_TOPIC, payload=f"{conf:.1f}", qos=0, retain=True)
                 self.client.publish(INFERENCE_TOPIC, payload=f"{inf_ms:.1f}", qos=0, retain=True)
                 self.client.publish(POLL_INTERVAL_TOPIC, payload=f"{sleep_time:.1f}", qos=0, retain=True)
@@ -559,7 +568,9 @@ class HomeAssistantMQTTBridge:
                     "confidence": round(conf, 1),
                     "inference_ms": inf_ms,
                     "tag_detected": res["tag_detected"],
-                    "valid": res.get("valid", True),
+                    "valid": res.get("valid", False),
+                    "stale": door_state.stale,
+                    "degraded": door_state.degraded,
                     "status": res.get("status"),
                     "y_position": res["y_pos"],
                     "status_disabled": GLOBAL_STATE.status_disabled,
