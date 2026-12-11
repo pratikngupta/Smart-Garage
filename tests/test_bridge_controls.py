@@ -332,6 +332,50 @@ class BridgeDoorStateIntegrationTests(TestCase):
         assert bridge._calibration["y_closed"] == 796
         assert bridge._estimator.push(None) == 50
 
+    def test_bad_position_window_keeps_the_previous_ruler_intact(self):
+        """A bad position_window must be refused whole, not half-applied.
+
+        DoorStateMachine and PositionEstimator are both constructed while
+        adopting a calibration, and a hand-edited position_window of "5" or -1
+        raises from deque(maxlen=...) rather than from from_calibration. Both
+        constructions have to sit inside the same guard: if the estimator
+        raised after the state machine had already been assigned, the bridge
+        would keep holding a new machine and calibration against an old
+        estimator -- the exact half-committed drift the rejection exists to
+        prevent. Asserting all three pieces of state together is what catches
+        that mistake; an estimator-only assertion would not.
+        """
+        bridge = self._bridge_with_temp_calibration()
+        assert bridge._estimator.push(50) == 50
+        calibration_before = dict(bridge._calibration)
+        config_before = bridge._state_config
+        machine_before = bridge._state_machine
+        estimator_before = bridge._estimator
+        # y_closed moves the ruler so the change is not skipped by the early
+        # return, and position_window is the key that raises.
+        detector.save_calibration({"y_closed": 800, "position_window": "5"})
+        bridge._refresh_calibration()
+        assert bridge._state_config is config_before
+        assert bridge._state_machine is machine_before
+        assert bridge._estimator is estimator_before
+        assert bridge._calibration == calibration_before
+        # The previous ruler still works: the survivor is a live estimator, not
+        # a stranded one.
+        assert bridge._estimator.push(None) == 50
+
+    def test_negative_position_window_is_refused_too(self):
+        """A negative window raises ValueError from deque, a different type.
+
+        The guard catches (ValueError, TypeError); this pins the ValueError
+        arm, which a only-TypeError guard would let escape into the poll loop.
+        """
+        bridge = self._bridge_with_temp_calibration()
+        machine_before = bridge._state_machine
+        detector.save_calibration({"y_closed": 800, "position_window": -1})
+        bridge._refresh_calibration()
+        assert bridge._state_machine is machine_before
+        assert bridge._calibration["y_closed"] == 796
+
     def test_cold_start_holds_state_and_position_until_first_valid_detection(self):
         """The cold-start gate holds on STATE/POSITION; stale/degraded reach ATTRIBUTES.
 
@@ -514,13 +558,13 @@ class BridgeDoorStateIntegrationTests(TestCase):
         assert POSITION_TOPIC not in published
         assert published[DOOR_AVAILABILITY_TOPIC] == "offline"
 
-    def test_diagnostics_payload_carries_exactly_the_six_health_fields(self):
+    def test_diagnostics_payload_carries_the_health_fields_and_rejection_reason(self):
         """The diagnostics sensor reports bridge health on every frame.
 
         Mid-travel is the frame used here because it is the case that proves
         the sensor is bridge-wide rather than door-scoped: the cover has no
         mapped state at all, yet diagnostics still reports. The field set is
-        pinned exactly, so a seventh field cannot ride along unnoticed.
+        pinned exactly, so an eighth field cannot ride along unnoticed.
         """
         bridge = self._run_one_frame(_detection(valid=True, open_percent=42))
         published = dict(bridge.client.published)
@@ -532,7 +576,26 @@ class BridgeDoorStateIntegrationTests(TestCase):
             "fault",
             "detection_rate",
             "last_confirmed_at",
+            "rejection_reason",
         }
+
+    def test_rejection_reason_reaches_the_published_payloads(self):
+        """A rejected detection must say why on the wire, not only in the return.
+
+        The detector has always produced rejection_reason, but no production
+        code read it, so an operator whose marker shrank past the size gate saw
+        valid=false and degraded=true with no way to tell "marker not found"
+        from implausible_size from out_of_travel. This is the seam that makes
+        the branch's most likely field failure diagnosable.
+        """
+        detection = _detection(valid=False)
+        detection["rejection_reason"] = "implausible_size"
+        bridge = self._run_one_frame(detection)
+        published = dict(bridge.client.published)
+        attrs = json.loads(published[ATTRIBUTES_TOPIC])
+        diagnostics = json.loads(published[DIAGNOSTICS_TOPIC])
+        assert attrs["rejection_reason"] == "implausible_size"
+        assert diagnostics["rejection_reason"] == "implausible_size"
 
     def test_status_disabled_still_overrides(self):
         """The disabled override applies after the state machine, not before."""
@@ -548,3 +611,90 @@ class BridgeDoorStateIntegrationTests(TestCase):
         assert ha_state == "closed"
         assert pct == 0
         assert motion == "disabled"
+
+
+class DeadCameraAvailabilityTests(TestCase):
+    """A dead camera must reach the cover's availability topic.
+
+    The snapshot-failure path continues before _track_frame, so no Observation
+    is produced and the state machine's miss ladder never sees the failure:
+    whatever the ladder does, it cannot carry this. The bridge keeps its own
+    consecutive-failure counter instead, and a single transient blip must not
+    flap the cover.
+    """
+
+    def _bridge_over_snapshot_outcomes(self, outcomes):
+        """Drive the poll loop over ``outcomes`` then stop.
+
+        Each "fail" raises out of take_snapshot; anything else returns a usable
+        path. The loop is stopped from inside both mocks, because the two paths
+        leave run() differently: a failure continues before the
+        wake_event.wait a success frame ends on, so neither stub alone stops
+        the loop and the other one spins forever.
+        """
+        bridge = HomeAssistantMQTTBridge(enable_web=False, publish_camera=False)
+        bridge.client = FakeMQTTClient()
+        calls = [0]
+
+        def snapshot(**kwargs):
+            calls[0] += 1
+            if calls[0] <= len(outcomes) and outcomes[calls[0] - 1] == "fail":
+                raise RuntimeError("camera unreachable")
+            return "snapshots/ha_live.jpg"
+
+        def stop_after_outcomes(*_args, **_kwargs):
+            """Clear running once every outcome has been consumed.
+
+            Both exit points need it: a failing frame continues before the
+            wake_event.wait a successful frame ends on, so a stub covering only
+            one path leaves the other spinning forever.
+            """
+            if calls[0] >= len(outcomes):
+                bridge.running = False
+
+        with mock.patch.object(
+            bridge_module, "take_snapshot", side_effect=snapshot
+        ), mock.patch.object(
+            bridge_module,
+            "detect_garage_status",
+            return_value=_detection(valid=True, open_percent=42),
+        ), mock.patch.object(
+            bridge.wake_event, "wait", side_effect=stop_after_outcomes
+        ), mock.patch("time.sleep", side_effect=stop_after_outcomes):
+            bridge.run()
+        return bridge
+
+    def _loop_availability_publishes(self, bridge):
+        """The DOOR_AVAILABILITY payloads the loop itself published.
+
+        run()'s finally block calls stop(), which publishes a final "offline";
+        that is shutdown noise, not part of the sequence under test.
+        """
+        return [
+            payload
+            for topic, payload in bridge.client.published
+            if topic == DOOR_AVAILABILITY_TOPIC
+        ][:-1]
+
+    def test_a_single_snapshot_blip_does_not_take_the_cover_offline(self):
+        bridge = self._bridge_over_snapshot_outcomes(["fail"])
+        assert self._loop_availability_publishes(bridge) == []
+
+    def test_consecutive_snapshot_failures_take_the_cover_offline(self):
+        """Exactly one "offline", on the limit'th failure -- not one per frame."""
+        limit = bridge_module.SNAPSHOT_FAILURE_LIMIT
+        bridge = self._bridge_over_snapshot_outcomes(["fail"] * limit)
+        assert self._loop_availability_publishes(bridge) == ["offline"]
+
+    def test_the_first_successful_snapshot_brings_the_cover_back(self):
+        limit = bridge_module.SNAPSHOT_FAILURE_LIMIT
+        bridge = self._bridge_over_snapshot_outcomes(["fail"] * limit + ["ok"])
+        # The second "online" is the counter recovering; the third is the
+        # ordinary per-frame availability publish on that same recovered frame,
+        # which keys on evidence rather than on the camera counter.
+        assert self._loop_availability_publishes(bridge) == [
+            "offline",
+            "online",
+            "online",
+        ]
+        assert bridge._consecutive_snapshot_failures == 0

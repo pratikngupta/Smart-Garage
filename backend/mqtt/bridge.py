@@ -99,6 +99,16 @@ _RULER_KEYS = (
 UNMAPPED_STATE = "unknown"
 
 
+# Consecutive snapshot failures before the cover is declared offline. Each
+# failed frame costs a full IDLE_INTERVAL (3s by default), so three failures is
+# roughly nine seconds of dead camera: enough to ride out a single transient
+# blip without flapping the cover, short enough that a persistently dead camera
+# does not keep reporting a stale position for long. The state machine's miss
+# ladder cannot carry this: the snapshot path continues before _track_frame, so
+# no Observation is ever produced and the ladder never sees the failure.
+SNAPSHOT_FAILURE_LIMIT = 3
+
+
 class HomeAssistantMQTTBridge:
     def __init__(
         self,
@@ -154,6 +164,11 @@ class HomeAssistantMQTTBridge:
         # Cold start has no position to report yet: publishing before the first
         # valid detection would fabricate "closed" at 0%.
         self._seen_valid = False
+        # Consecutive snapshot failures, the give-up policy behind the cover's
+        # availability topic. The state machine cannot count these: the snapshot
+        # path continues before _track_frame, so no Observation is produced and
+        # its miss ladder never fires.
+        self._consecutive_snapshot_failures = 0
 
         # Set configured polling frequencies on GLOBAL_STATE for web dashboard
         GLOBAL_STATE.poll_interval_idle = IDLE_INTERVAL
@@ -211,8 +226,21 @@ class HomeAssistantMQTTBridge:
             k: self._calibration.get(k) for k in _RULER_KEYS
         }:
             return
+        # Construct into locals, then commit. Assigning as we go would leave
+        # the bridge holding a new state machine and calibration against an old
+        # estimator if the PositionEstimator construction below raised -- the
+        # half-committed drift the rejection exists to prevent.
         try:
             state_config = DoorStateConfig.from_calibration(calibration)
+            state_machine = DoorStateMachine(state_config)
+            # Rebuild rather than reset(): position_window fixes the estimator's
+            # maxlen at construction, so reset() alone would drop the history
+            # while silently keeping the previous window size. A hand-edited
+            # position_window ("5", null, negative) raises here the same way
+            # from_calibration does, so it is built inside the same guard.
+            estimator = PositionEstimator(
+                window=calibration.get("position_window", 5)
+            )
         except (ValueError, TypeError) as exc:
             # TypeError covers a hand-edited value of the wrong type (e.g.
             # "stall_frames": "fast"): the untyped dataclass accepts it, and the
@@ -226,13 +254,8 @@ class HomeAssistantMQTTBridge:
         # by the next save.
         self._calibration = dict(calibration)
         self._state_config = state_config
-        self._state_machine = DoorStateMachine(state_config)
-        # Rebuild rather than reset(): position_window fixes the estimator's
-        # maxlen at construction, so reset() alone would drop the history while
-        # silently keeping the previous window size.
-        self._estimator = PositionEstimator(
-            window=self._calibration.get("position_window", 5)
-        )
+        self._state_machine = state_machine
+        self._estimator = estimator
 
     # ------------------------------------------------------------------
     # Fast polling mode control
@@ -285,6 +308,40 @@ class HomeAssistantMQTTBridge:
         never disagree about what the cover's availability topic means.
         """
         return self._seen_valid or GLOBAL_STATE.status_disabled
+
+    def _note_snapshot_failure(self, t_now: str) -> None:
+        """Count a snapshot failure and take the cover offline once they pile up.
+
+        A single transient blip must not flap the cover, so the topic flips only
+        on the SNAPSHOT_FAILURE_LIMIT'th consecutive failure. Published here
+        rather than by the per-frame publish because this path continues before
+        that code runs; the last retained "online" would otherwise stand while
+        the camera stays dead and the cover keeps reporting a stale position.
+        """
+        self._consecutive_snapshot_failures += 1
+        if self._consecutive_snapshot_failures == SNAPSHOT_FAILURE_LIMIT:
+            print(
+                f"[{t_now}] {SNAPSHOT_FAILURE_LIMIT} consecutive snapshot "
+                "failures - marking the cover offline",
+                file=sys.stderr,
+            )
+            self.client.publish(
+                DOOR_AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True
+            )
+
+    def _note_snapshot_success(self) -> None:
+        """Clear the failure counter and bring the cover back on the first success.
+
+        Only republishes when the counter was non-zero: during healthy running
+        the per-frame publish already owns this topic, and republishing every
+        frame would put a retained qos-1 message on the wire each cycle.
+        """
+        if not self._consecutive_snapshot_failures:
+            return
+        self._consecutive_snapshot_failures = 0
+        self.client.publish(
+            DOOR_AVAILABILITY_TOPIC, payload="online", qos=1, retain=True
+        )
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         print(f"Connected to MQTT broker (rc: {rc})")
@@ -598,14 +655,25 @@ class HomeAssistantMQTTBridge:
                     # A gap invalidates the median window: positions measured
                     # before it are not comparable to positions after it.
                     self._estimator.reset()
+                    self._note_snapshot_failure(t_now)
                     time.sleep(IDLE_INTERVAL)
                     continue
+                self._note_snapshot_success()
 
-                res = detect_garage_status(
-                    image_input=img_path,
-                    annotate=self.publish_camera or self.enable_web,
-                    output_annotated_path=temp_annotated if (self.publish_camera or self.enable_web) else None,
-                )
+                try:
+                    res = detect_garage_status(
+                        image_input=img_path,
+                        annotate=self.publish_camera or self.enable_web,
+                        output_annotated_path=temp_annotated if (self.publish_camera or self.enable_web) else None,
+                    )
+                except Exception as err:
+                    # check_plausibility reads five calibration keys per frame and
+                    # this loop has no generic handler, so a hand-edited value of
+                    # the wrong type would otherwise end tracking for good.
+                    print(f"[{t_now}] Detection error: {err}", file=sys.stderr)
+                    self._estimator.reset()
+                    time.sleep(IDLE_INTERVAL)
+                    continue
                 conf = res["confidence"] * 100
                 inf_ms = res["inference_ms"]
 
@@ -637,15 +705,18 @@ class HomeAssistantMQTTBridge:
                 # mapped state for the entire journey, and the cover must not go
                 # unavailable while the door moves.
                 #
-                # _seen_valid is monotonic, so this does not say "can this entity
-                # tell you anything right now": once the camera dies mid-run the
-                # snapshot path `continue`s before reaching this publish, the last
-                # retained "online" stands, and the cover keeps reporting a stale
-                # position. Wiring that honestly needs a give-up policy -- a
-                # transient camera blip must not take the cover offline, a
-                # persistently dead one should -- and that policy lives in the
-                # state machine's miss ladder (Task 10), not here. Known
-                # limitation, carried forward. The LWT covers process death only.
+                # _seen_valid is monotonic, so it answers "has this bridge ever
+                # seen a valid frame", not "can it tell you anything right now".
+                # It is deliberately not the camera-health signal: a camera that
+                # dies mid-run leaves the last retained "online" standing while
+                # the cover keeps reporting a stale position. That job belongs to
+                # the consecutive-snapshot-failure counter (see
+                # _note_snapshot_failure), which flips this topic offline on the
+                # SNAPSHOT_FAILURE_LIMIT'th failure and back on the first success.
+                # The state machine's miss ladder cannot carry it: the snapshot
+                # path continues before _track_frame, so no Observation is ever
+                # produced and the ladder never sees the failure. The LWT covers
+                # process death only.
                 has_evidence = self._has_evidence()
 
                 # POSITION gates on the position alone. Gating it on endpoint
@@ -678,6 +749,10 @@ class HomeAssistantMQTTBridge:
                     "stale": door_state.stale,
                     "degraded": door_state.degraded,
                     "status": res.get("status"),
+                    # Why the detector rejected this frame. Without it an operator
+                    # seeing valid=false cannot tell "marker not found" from
+                    # implausible_size from out_of_travel.
+                    "rejection_reason": res.get("rejection_reason"),
                     "y_position": res["y_pos"],
                     "status_disabled": GLOBAL_STATE.status_disabled,
                     "polling_interval_sec": round(sleep_time, 2),
@@ -701,8 +776,10 @@ class HomeAssistantMQTTBridge:
                     retain=True,
                 )
 
-                # Diagnostics health payload. Six fields, exactly the DoorState
-                # health contract; door_state drives value_template as the state.
+                # Diagnostics health payload. The six DoorState health fields
+                # plus the detector's rejection reason, which is the only way to
+                # tell one rejection from another. door_state drives value_template
+                # as the state.
                 diagnostics = {
                     "door_state": door_state.state,
                     "stale": door_state.stale,
@@ -710,6 +787,7 @@ class HomeAssistantMQTTBridge:
                     "fault": door_state.fault,
                     "detection_rate": door_state.detection_rate,
                     "last_confirmed_at": door_state.last_confirmed_at,
+                    "rejection_reason": res.get("rejection_reason"),
                 }
                 self.client.publish(
                     DIAGNOSTICS_TOPIC, json.dumps(diagnostics), qos=0, retain=True
