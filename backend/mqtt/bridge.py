@@ -176,8 +176,12 @@ class HomeAssistantMQTTBridge:
         self.client.on_connect = self._on_connect
         self.client.on_message = self._on_message
 
-        # Set LWT so HA marks entity offline if service terminates
+        # Set LWT so HA marks entity offline if service terminates. The cover
+        # has its own topic, so it needs its own will: without it a crash or a
+        # lost broker connection leaves DOOR_AVAILABILITY_TOPIC retained at
+        # "online" and Home Assistant shows the cover available for ever.
         self.client.will_set(AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True)
+        self.client.will_set(DOOR_AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True)
 
         self.running = False
         self.current_state = "closed"
@@ -273,6 +277,15 @@ class HomeAssistantMQTTBridge:
     # MQTT callbacks
     # ------------------------------------------------------------------
 
+    def _has_evidence(self) -> bool:
+        """True once this process has produced a valid frame, or status is off.
+
+        Monotonic in _seen_valid, so it means "has ever", not "is currently".
+        Shared by the connect-time seed and the per-frame publish so the two can
+        never disagree about what the cover's availability topic means.
+        """
+        return self._seen_valid or GLOBAL_STATE.status_disabled
+
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         print(f"Connected to MQTT broker (rc: {rc})")
         # Subscribe to command, trigger, scan, calibrate, and status topics from HA
@@ -290,6 +303,15 @@ class HomeAssistantMQTTBridge:
             print(f"[+] Subscribed to motion topic: {topic} (device {device_id_for_topic(topic)})", flush=True)
 
         client.publish(AVAILABILITY_TOPIC, payload="online", qos=1, retain=True)
+        # Seed the cover's topic from current evidence so a first run against an
+        # empty broker does not leave the cover without any availability payload
+        # until the first frame completes.
+        client.publish(
+            DOOR_AVAILABILITY_TOPIC,
+            payload="online" if self._has_evidence() else "offline",
+            qos=1,
+            retain=True,
+        )
         client.publish(
             STATUS_DISABLED_STATE_TOPIC,
             payload="ON" if GLOBAL_STATE.status_disabled else "OFF",
@@ -609,12 +631,22 @@ class HomeAssistantMQTTBridge:
                 # is closed at 0% on no evidence at all, and while the machine
                 # has no confirmed position (e.g. right after a recalibration
                 # swapped in a fresh one) so no stale pre-ruler position leaks.
-                # Availability answers "can this entity tell you anything at
-                # all", so it keys on evidence rather than on whether the state
+                # Availability answers "has this bridge ever seen a valid
+                # frame", so it keys on evidence rather than on whether the state
                 # machine has mapped the door to an endpoint. Mid-travel has no
                 # mapped state for the entire journey, and the cover must not go
                 # unavailable while the door moves.
-                has_evidence = self._seen_valid or GLOBAL_STATE.status_disabled
+                #
+                # _seen_valid is monotonic, so this does not say "can this entity
+                # tell you anything right now": once the camera dies mid-run the
+                # snapshot path `continue`s before reaching this publish, the last
+                # retained "online" stands, and the cover keeps reporting a stale
+                # position. Wiring that honestly needs a give-up policy -- a
+                # transient camera blip must not take the cover offline, a
+                # persistently dead one should -- and that policy lives in the
+                # state machine's miss ladder (Task 10), not here. Known
+                # limitation, carried forward. The LWT covers process death only.
+                has_evidence = self._has_evidence()
 
                 # POSITION gates on the position alone. Gating it on endpoint
                 # confirmation would darken the sensor exactly while the door
@@ -736,6 +768,11 @@ class HomeAssistantMQTTBridge:
                 pass
         try:
             self.client.publish(AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True)
+            # Clean-shutdown counterpart to the cover's LWT: a Ctrl-C must take
+            # the cover offline too, not just the bridge-wide entities.
+            self.client.publish(
+                DOOR_AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True
+            )
             self.client.loop_stop()
             self.client.disconnect()
         except Exception:

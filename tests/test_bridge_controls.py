@@ -41,6 +41,12 @@ class FakeMQTTClient:
     def publish(self, topic, payload=None, qos=0, retain=False):
         self.published.append((topic, payload))
 
+    def loop_stop(self):
+        pass
+
+    def disconnect(self):
+        pass
+
 
 class FakeMessage:
     def __init__(self, topic, payload):
@@ -115,6 +121,57 @@ class HAControlsStillWorkTests(TestCase):
         published = dict(bridge.client.published)
         assert published[AVAILABILITY_TOPIC] == "online"
         assert published[STATUS_DISABLED_STATE_TOPIC] in ("ON", "OFF")
+
+
+class _RecordingMQTTClient:
+    """A paho stand-in that records will_set registrations instead of sending them.
+
+    Only the surface HomeAssistantMQTTBridge.__init__ touches, so a test can
+    assert what last will the bridge asked the broker to hold.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self.wills = []
+
+    def username_pw_set(self, *args, **kwargs):
+        pass
+
+    def will_set(self, topic, payload=None, qos=0, retain=False):
+        self.wills.append((topic, payload, qos, retain))
+
+
+class DoorAvailabilityDeathSignalTests(TestCase):
+    """The cover's own topic must carry a death signal, or HA never learns it died.
+
+    The cover left the bridge-wide AVAILABILITY_TOPIC, which is the topic that
+    carries the last will. A topic with no will stays retained at "online"
+    through a crash, a kill -9 and a lost broker connection.
+    """
+
+    def test_cover_availability_topic_has_an_offline_last_will(self):
+        with mock.patch.object(bridge_module.mqtt, "Client", _RecordingMQTTClient):
+            bridge = HomeAssistantMQTTBridge(enable_web=False)
+        wills = {
+            topic: (payload, qos, retain)
+            for topic, payload, qos, retain in bridge.client.wills
+        }
+        assert DOOR_AVAILABILITY_TOPIC in wills, (
+            f"no last will on {DOOR_AVAILABILITY_TOPIC}; the cover would stay "
+            "retained online after a crash"
+        )
+        payload, qos, retain = wills[DOOR_AVAILABILITY_TOPIC]
+        assert payload == "offline"
+        # QoS 1 and retained, so the broker can deliver it and HA can read it
+        # back after a restart -- the same contract as the bridge-wide will.
+        assert qos == 1 and retain is True
+
+    def test_clean_shutdown_publishes_offline_on_the_cover_topic(self):
+        bridge = HomeAssistantMQTTBridge(enable_web=False)
+        bridge.client = FakeMQTTClient()
+        bridge.stop()
+        published = dict(bridge.client.published)
+        assert published[DOOR_AVAILABILITY_TOPIC] == "offline"
+        assert published[AVAILABILITY_TOPIC] == "offline"
 
 
 class BridgeDoorStateIntegrationTests(TestCase):
@@ -323,7 +380,8 @@ class BridgeDoorStateIntegrationTests(TestCase):
         # "unknown" on STATE_TOPIC, which is not one of the cover's declared
         # state values (open/opening/closed/closing) and has no Home Assistant
         # mapping. Do not "restore" this to 1 without knowing that is exactly
-        # what the availability change removed.
+        # what the `ha_state != UNMAPPED_STATE` term in the publish_state gate
+        # removed -- the availability publish is unrelated and still runs.
         assert len(state_pubs) == 0
         assert position_pubs == ["42"]
         attrs = json.loads(dict(bridge.client.published)[ATTRIBUTES_TOPIC])
@@ -374,7 +432,13 @@ class BridgeDoorStateIntegrationTests(TestCase):
         published = dict(bridge.client.published)
         assert published[STATE_TOPIC] == "closed"
         assert published[POSITION_TOPIC] == "0"
-        assert published[DOOR_AVAILABILITY_TOPIC] == "online"
+        # The frame said online; run()'s finally block then publishes the
+        # clean-shutdown "offline". A dict() collapses repeats to the last,
+        # so read the ordered publishes to tell the two apart.
+        door_avail = [
+            p for t, p in bridge.client.published if t == DOOR_AVAILABILITY_TOPIC
+        ]
+        assert door_avail == ["online", "offline"]
         # The machine really had nothing to map here, which is the whole point:
         # the published "closed" comes from the override, not the machine.
         assert bridge._seen_valid is False
@@ -429,7 +493,12 @@ class BridgeDoorStateIntegrationTests(TestCase):
 
         assert published[POSITION_TOPIC] == "42"
         assert STATE_TOPIC not in published
-        assert published[DOOR_AVAILABILITY_TOPIC] == "online"
+        # Ordered, because run()'s finally block appends the clean-shutdown
+        # "offline" behind the frame's "online" (see the cold-start test).
+        door_avail = [
+            p for t, p in bridge.client.published if t == DOOR_AVAILABILITY_TOPIC
+        ]
+        assert door_avail == ["online", "offline"]
 
     def test_no_evidence_takes_the_cover_offline(self):
         """Before any valid detection the cover is unavailable, not merely silent.
