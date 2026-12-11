@@ -219,8 +219,66 @@ class BridgeDoorStateIntegrationTests(TestCase):
         assert bridge._state_machine is machine_before
         assert bridge._estimator.push(None) == 50
 
-    def test_cold_start_publishes_nothing_until_the_first_valid_detection(self):
-        """The cold-start gate holds, and stale/degraded reach the attributes.
+    def test_recibration_change_resets_position_history(self):
+        """Re-declaring reference_resolution clears the estimator like any ruler move.
+
+        reference_resolution is the calibration's declared reference size, not
+        the camera's live frame size: the detector does not report frame
+        dimensions, so a recalibration is the only way a resolution change ever
+        reaches the bridge (see the _RULER_KEYS comment). This covers the key's
+        membership in _RULER_KEYS, which the y_closed test does not.
+        """
+        bridge = self._bridge_with_temp_calibration()
+        assert bridge._estimator.push(50) == 50
+        machine_before = bridge._state_machine
+        detector.save_calibration({"reference_resolution": [1920, 1080]})
+        bridge._refresh_calibration()
+        assert bridge._estimator.push(None) is None
+        assert bridge._state_machine is not machine_before
+
+    def test_position_window_change_rebuilds_the_estimator(self):
+        """position_window is watched, so it must also be re-applied.
+
+        PositionEstimator fixes its maxlen at construction, so clearing the
+        window is not enough: the next pushes have to honour the new size. The
+        median of [10, 20, 30] over a window of 2 is 25, not 20.
+        """
+        bridge = self._bridge_with_temp_calibration()
+        detector.save_calibration({"position_window": 2})
+        bridge._refresh_calibration()
+        bridge._estimator.push(10)
+        bridge._estimator.push(20)
+        assert bridge._estimator.push(30) == 25
+
+    def test_misordered_stall_config_keeps_the_previous_ruler(self):
+        """A bad calibration must not escape into the per-frame poll path.
+
+        DoorStateConfig.from_calibration raises on stall_frames <= a
+        confirmation run, and _refresh_calibration runs every frame from a loop
+        with no generic handler, so an escaping raise would kill the tracking
+        thread for good. A hand-edited file that also moves a ruler key is what
+        reaches the rebuild: stall_frames alone is not in _RULER_KEYS, so the
+        change would return early and never validate.
+        """
+        bridge = self._bridge_with_temp_calibration()
+        assert bridge._estimator.push(50) == 50
+        config_before = bridge._state_config
+        machine_before = bridge._state_machine
+        detector.save_calibration({"y_closed": 800, "stall_frames": 2})
+        bridge._refresh_calibration()
+        # The whole adoption is refused, not half-applied: no new machine, and
+        # the snapshot still describes the ruler the machine was built from.
+        assert bridge._state_config is config_before
+        assert bridge._state_machine is machine_before
+        assert bridge._calibration["y_closed"] == 796
+        assert bridge._estimator.push(None) == 50
+
+    def test_cold_start_holds_state_and_position_until_first_valid_detection(self):
+        """The cold-start gate holds on STATE/POSITION; stale/degraded reach ATTRIBUTES.
+
+        Telemetry topics (CONFIDENCE, INFERENCE, POLL_INTERVAL) do publish on the
+        invalid frame by design, so this pins the two topics that must not
+        fabricate a position, plus the attributes payload.
 
         Drives the real poll loop with one invalid frame then one valid
         frame: no STATE or POSITION may reach the client before the valid

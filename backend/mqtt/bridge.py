@@ -66,6 +66,13 @@ from .motion import MotionTracker, device_id_for_topic, is_motion_topic, parse_m
 # (corridors, updated_at, status_disabled, ...) must not trigger that rebuild:
 # every save stamps updated_at, so comparing the whole mapping would wipe
 # confirmed state on every save.
+#
+# ``reference_resolution`` is the size declared by the calibration itself, not
+# the camera's live frame size: detect_garage_status does not report frame
+# dimensions, so the bridge only ever sees a resolution when someone
+# recalibrates. A camera whose frame size changes underneath the bridge without
+# a recalibration is not observed here at all; those frames reach the state
+# machine only if the detector's plausibility gate (Task 6) lets them through.
 _RULER_KEYS = (
     "y_closed",
     "y_open",
@@ -171,18 +178,38 @@ class HomeAssistantMQTTBridge:
         save_calibration() stamps updated_at on every save, so comparing the
         whole mapping would rebuild the machine (wiping confirmed state, the
         command window and the miss ladder) on any save at all.
+
+        An unusable calibration is rejected rather than propagated: a
+        hand-edited calibration.json can misorder the stall invariant, which
+        DoorStateConfig.from_calibration raises ValueError on, and this runs
+        every frame from a poll loop with no generic per-frame handler. Letting
+        it escape would kill the tracking thread for good, so the previous
+        ruler is kept and the rejection is reported.
         """
         calibration = load_calibration()
         if {k: calibration.get(k) for k in _RULER_KEYS} == {
             k: self._calibration.get(k) for k in _RULER_KEYS
         }:
             return
+        try:
+            state_config = DoorStateConfig.from_calibration(calibration)
+        except ValueError as exc:
+            print(
+                f"[!] Calibration change rejected, keeping the previous ruler: {exc}",
+                flush=True,
+            )
+            return
         # Snapshot again: the cache object stays alive and is mutated in place
         # by the next save.
         self._calibration = dict(calibration)
-        self._state_config = DoorStateConfig.from_calibration(self._calibration)
-        self._state_machine = DoorStateMachine(self._state_config)
-        self._estimator.reset()
+        self._state_config = state_config
+        self._state_machine = DoorStateMachine(state_config)
+        # Rebuild rather than reset(): position_window fixes the estimator's
+        # maxlen at construction, so reset() alone would drop the history while
+        # silently keeping the previous window size.
+        self._estimator = PositionEstimator(
+            window=self._calibration.get("position_window", 5)
+        )
 
     # ------------------------------------------------------------------
     # Fast polling mode control
