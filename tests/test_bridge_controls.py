@@ -516,6 +516,53 @@ class BridgeDoorStateIntegrationTests(TestCase):
             GLOBAL_STATE.status_disabled = previous_disabled
         return bridge
 
+    def test_a_detection_error_costs_one_frame_not_the_loop(self):
+        """A raising detector is survived, and is not counted as a camera failure.
+
+        detect_garage_status reads five calibration keys per frame and the loop's
+        only handler for that call is the one under test, so a hand-edited value
+        of the wrong type would otherwise end tracking for good. The frame after
+        the error must publish normally.
+
+        The counter is the sharper assertion: a detection error says nothing about
+        the camera, so it must leave _consecutive_snapshot_failures alone. If the
+        detection boundary were allowed to feed that counter, a bad calibration
+        value would take the cover offline -- two unrelated failures sharing one
+        budget.
+        """
+        bridge = HomeAssistantMQTTBridge(enable_web=False, publish_camera=False)
+        bridge.client = FakeMQTTClient()
+        calls = [0]
+
+        def detect(**kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("bad calibration value")
+            # Clear running on the frame that succeeds. The detection handler ends
+            # in sleep(IDLE_INTERVAL) then continue, back to an unbounded
+            # `while self.running`, so this flag is the only way out: a stub that
+            # raises every frame never returns, and the handler catches Exception,
+            # so a sentinel exception cannot escape it either.
+            bridge.running = False
+            return _detection(valid=True, open_percent=42)
+
+        with mock.patch.object(
+            bridge_module, "take_snapshot", return_value="snapshots/ha_live.jpg"
+        ), mock.patch.object(
+            bridge_module, "detect_garage_status", side_effect=detect
+        ), mock.patch("time.sleep"), mock.patch.object(
+            bridge.wake_event, "wait"
+        ):
+            bridge.run()
+
+        positions = [
+            payload
+            for topic, payload in bridge.client.published
+            if topic == POSITION_TOPIC
+        ]
+        assert positions == ["42"]
+        assert bridge._consecutive_snapshot_failures == 0
+
     def test_mid_travel_publishes_position_and_no_undeclared_state(self):
         """Mid-travel publishes POSITION and stays online, but publishes no STATE.
 
@@ -689,12 +736,16 @@ class DeadCameraAvailabilityTests(TestCase):
     def test_the_first_successful_snapshot_brings_the_cover_back(self):
         limit = bridge_module.SNAPSHOT_FAILURE_LIMIT
         bridge = self._bridge_over_snapshot_outcomes(["fail"] * limit + ["ok"])
-        # The second "online" is the counter recovering; the third is the
-        # ordinary per-frame availability publish on that same recovered frame,
-        # which keys on evidence rather than on the camera counter.
+        # The counter recovering republishes what the evidence says, not
+        # "online" unconditionally: this frame is the first to reach the camera
+        # again but still no valid detection has been seen, so the recovery
+        # publish is another "offline". The third "online" is the ordinary
+        # per-frame publish later in that same frame, once the valid detection
+        # has produced the evidence. Gating both on evidence is what stops the
+        # recovery path from claiming "online" on a cover with nothing to show.
         assert self._loop_availability_publishes(bridge) == [
             "offline",
-            "online",
+            "offline",
             "online",
         ]
         assert bridge._consecutive_snapshot_failures == 0

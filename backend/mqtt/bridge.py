@@ -109,6 +109,22 @@ UNMAPPED_STATE = "unknown"
 SNAPSHOT_FAILURE_LIMIT = 3
 
 
+def _position_window(calibration: dict) -> int:
+    """Read position_window as a positive int, refusing every other shape.
+
+    deque(maxlen=...) only rejects two of the three bad shapes a hand-edited
+    calibration can hold: "5" raises TypeError and a negative raises ValueError,
+    but None is legal and means *unbounded*, so it would be accepted silently
+    and yield a window that grows for the life of the process -- a slow leak
+    rather than a crash. Validating here makes all three fail the same way, at
+    the point the value is read, so the caller's guard rejects them alike.
+    """
+    window = calibration.get("position_window", 5)
+    if not isinstance(window, int) or window < 1:
+        raise ValueError(f"position_window must be a positive int, got {window!r}")
+    return window
+
+
 class HomeAssistantMQTTBridge:
     def __init__(
         self,
@@ -155,9 +171,7 @@ class HomeAssistantMQTTBridge:
         self._calibration = dict(load_calibration())
         self._state_config = DoorStateConfig.from_calibration(self._calibration)
         self._state_machine = DoorStateMachine(self._state_config)
-        self._estimator = PositionEstimator(
-            window=self._calibration.get("position_window", 5)
-        )
+        self._estimator = PositionEstimator(window=_position_window(self._calibration))
         # Operator intent waiting to be handed to the state machine; the poll
         # loop consumes and clears it each frame.
         self._pending_command: Command | None = None
@@ -235,12 +249,10 @@ class HomeAssistantMQTTBridge:
             state_machine = DoorStateMachine(state_config)
             # Rebuild rather than reset(): position_window fixes the estimator's
             # maxlen at construction, so reset() alone would drop the history
-            # while silently keeping the previous window size. A hand-edited
-            # position_window ("5", null, negative) raises here the same way
-            # from_calibration does, so it is built inside the same guard.
-            estimator = PositionEstimator(
-                window=calibration.get("position_window", 5)
-            )
+            # while silently keeping the previous window size. _position_window
+            # refuses "5", null and negatives alike, so all three reach this
+            # guard the same way from_calibration does.
+            estimator = PositionEstimator(window=_position_window(calibration))
         except (ValueError, TypeError) as exc:
             # TypeError covers a hand-edited value of the wrong type (e.g.
             # "stall_frames": "fast"): the untyped dataclass accepts it, and the
@@ -335,12 +347,21 @@ class HomeAssistantMQTTBridge:
         Only republishes when the counter was non-zero: during healthy running
         the per-frame publish already owns this topic, and republishing every
         frame would put a retained qos-1 message on the wire each cycle.
+
+        The payload keys on evidence, like the per-frame publish, not on the
+        counter. A camera that was dead before this process ever produced a
+        valid frame reaches here with _seen_valid still False, and an unguarded
+        "online" would put the cover back on the wire only for the same frame's
+        per-frame publish to take it straight back off -- a same-frame flicker.
         """
         if not self._consecutive_snapshot_failures:
             return
         self._consecutive_snapshot_failures = 0
         self.client.publish(
-            DOOR_AVAILABILITY_TOPIC, payload="online", qos=1, retain=True
+            DOOR_AVAILABILITY_TOPIC,
+            payload="online" if self._has_evidence() else "offline",
+            qos=1,
+            retain=True,
         )
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
