@@ -38,6 +38,12 @@ DEFAULT_TRIGGER_BUTTON = os.environ.get(
 # Topic Base
 BASE_TOPIC = "garage_camera"
 AVAILABILITY_TOPIC = f"{BASE_TOPIC}/status"
+# The cover's availability is scoped to the door: it goes offline whenever the
+# state machine has no ha_state, which is not a condition for the bridge as a whole.
+DOOR_AVAILABILITY_TOPIC = f"{BASE_TOPIC}/door/availability"
+# JSON attributes for the diagnostics sensor, kept separate from ATTRIBUTES_TOPIC
+# because that topic is already the cover's json_attributes_topic.
+DIAGNOSTICS_TOPIC = f"{BASE_TOPIC}/door/diagnostics"
 STATE_TOPIC = f"{BASE_TOPIC}/door/state"
 POSITION_TOPIC = f"{BASE_TOPIC}/door/position"
 COMMAND_TOPIC = f"{BASE_TOPIC}/door/set"

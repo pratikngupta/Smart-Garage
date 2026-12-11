@@ -9,6 +9,8 @@ from .config import (
     CALIBRATE_OPEN_TOPIC,
     COMMAND_TOPIC,
     CONFIDENCE_TOPIC,
+    DIAGNOSTICS_TOPIC,
+    DOOR_AVAILABILITY_TOPIC,
     IMAGE_TOPIC,
     INFERENCE_TOPIC,
     MOTION_TOPIC,
@@ -45,7 +47,7 @@ def publish_discovery(client, discovery_prefix: str, publish_camera: bool = True
         "payload_close": "CLOSE",
         "payload_stop": "STOP",
         "json_attributes_topic": ATTRIBUTES_TOPIC,
-        "availability_topic": AVAILABILITY_TOPIC,
+        "availability_topic": DOOR_AVAILABILITY_TOPIC,
         "payload_available": "online",
         "payload_not_available": "offline",
         "state_open": "open",
@@ -254,7 +256,28 @@ def publish_discovery(client, discovery_prefix: str, publish_camera: bool = True
         retain=True,
     )
 
-    # 12+. Per-Scrypted-device Binary Sensor -> binary_sensor.garage_camera_motion_{deviceId}
+    # 12. Diagnostics Sensor -> sensor.garage_camera_diagnostics
+    # Bridge-wide, not door-specific, so it stays on the shared availability topic.
+    diagnostics_config = {
+        "name": "Garage Camera Diagnostics",
+        "unique_id": "garage_camera_diagnostics",
+        "object_id": "garage_camera_diagnostics",
+        "state_topic": DIAGNOSTICS_TOPIC,
+        "value_template": "{{ value_json.door_state }}",
+        "json_attributes_topic": DIAGNOSTICS_TOPIC,
+        "entity_category": "diagnostic",
+        "icon": "mdi:stethoscope",
+        "availability_topic": AVAILABILITY_TOPIC,
+        "device": device_info,
+    }
+    client.publish(
+        f"{discovery_prefix}/sensor/garage_camera/diagnostics/config",
+        json.dumps(diagnostics_config),
+        qos=1,
+        retain=True,
+    )
+
+    # 13+. Per-Scrypted-device Binary Sensor -> binary_sensor.garage_camera_motion_{deviceId}
     for did in SCRYPTED_MOTION_DEVICE_IDS:
         motion_device_config = {
             "name": f"Garage Camera Motion (Camera {did})",

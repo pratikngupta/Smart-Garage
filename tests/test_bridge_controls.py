@@ -10,6 +10,8 @@ from backend.mqtt.bridge import HomeAssistantMQTTBridge
 from backend.mqtt.config import (
     ATTRIBUTES_TOPIC,
     AVAILABILITY_TOPIC,
+    DIAGNOSTICS_TOPIC,
+    DOOR_AVAILABILITY_TOPIC,
     CALIBRATE_CLOSED_TOPIC,
     CALIBRATE_OPEN_TOPIC,
     COMMAND_TOPIC,
@@ -281,9 +283,8 @@ class BridgeDoorStateIntegrationTests(TestCase):
         fabricate a position, plus the attributes payload.
 
         Drives the real poll loop with one invalid frame then one valid
-        frame: no STATE or POSITION may reach the client before the valid
-        detection, and the ATTRIBUTES payload must carry the machine's
-        stale/degraded flags.
+        frame: nothing may reach the client before the valid detection, and
+        the ATTRIBUTES payload must carry the machine's stale/degraded flags.
         """
         bridge = HomeAssistantMQTTBridge(enable_web=False, publish_camera=False)
         bridge.client = FakeMQTTClient()
@@ -315,13 +316,154 @@ class BridgeDoorStateIntegrationTests(TestCase):
 
         state_pubs = [p for t, p in bridge.client.published if t == STATE_TOPIC]
         position_pubs = [p for t, p in bridge.client.published if t == POSITION_TOPIC]
-        # Only the valid frame published: the invalid cold-start frame was
-        # held back instead of fabricating closed at 0%.
-        assert len(state_pubs) == 1
+        # The invalid cold-start frame published nothing rather than
+        # fabricating closed at 0%. The valid frame publishes POSITION but no
+        # STATE: at 42% the door is mid-travel, and the machine maps only near
+        # the endpoints, so ha_state is None there. Publishing it would put
+        # "unknown" on STATE_TOPIC, which is not one of the cover's declared
+        # state values (open/opening/closed/closing) and has no Home Assistant
+        # mapping. Do not "restore" this to 1 without knowing that is exactly
+        # what the availability change removed.
+        assert len(state_pubs) == 0
         assert position_pubs == ["42"]
         attrs = json.loads(dict(bridge.client.published)[ATTRIBUTES_TOPIC])
         assert "stale" in attrs and "degraded" in attrs
         assert attrs["stale"] is False and attrs["degraded"] is False
+
+    def test_status_disabled_before_first_valid_detection_reports_closed(self):
+        """A disabled door reports closed/0% before any valid detection.
+
+        The cold-start gate is ``(self._seen_valid or GLOBAL_STATE.status_disabled)``,
+        so disabling status deliberately bypasses the hold: an operator who
+        turns the door off is asserting its state, and that assertion must not
+        wait on a detection. This pins both halves of the availability pairing
+        in that window -- STATE/POSITION carry the overridden closed/0, and
+        DOOR_AVAILABILITY stays online.
+
+        It also pins why the state gate keys on the resolved ha_state rather
+        than door_state.ha_state: the machine has nothing to map at cold start
+        (ha_state is None), but the override resolves it to "closed", which is
+        a declared cover state and must not be withheld.
+        """
+        bridge = HomeAssistantMQTTBridge(enable_web=False, publish_camera=False)
+        bridge.client = FakeMQTTClient()
+        detections = iter([_detection(valid=False)])
+        frames = [0]
+
+        def fake_wait(timeout=None):
+            frames[0] += 1
+            if frames[0] >= 1:
+                bridge.running = False
+
+        previous_disabled = GLOBAL_STATE.status_disabled
+        GLOBAL_STATE.status_disabled = True
+        try:
+            with mock.patch.object(
+                bridge_module, "take_snapshot", return_value="snapshots/ha_live.jpg"
+            ), mock.patch.object(
+                bridge_module,
+                "detect_garage_status",
+                side_effect=lambda **kwargs: next(detections),
+            ), mock.patch.object(
+                bridge.wake_event, "wait", side_effect=fake_wait
+            ):
+                bridge.run()
+        finally:
+            GLOBAL_STATE.status_disabled = previous_disabled
+
+        published = dict(bridge.client.published)
+        assert published[STATE_TOPIC] == "closed"
+        assert published[POSITION_TOPIC] == "0"
+        assert published[DOOR_AVAILABILITY_TOPIC] == "online"
+        # The machine really had nothing to map here, which is the whole point:
+        # the published "closed" comes from the override, not the machine.
+        assert bridge._seen_valid is False
+
+    def _run_one_frame(self, detection, status_disabled=False):
+        """Drive the real poll loop for a single frame and return what published."""
+        bridge = HomeAssistantMQTTBridge(enable_web=False, publish_camera=False)
+        bridge.client = FakeMQTTClient()
+        detections = iter([detection])
+        frames = [0]
+
+        def fake_wait(timeout=None):
+            frames[0] += 1
+            if frames[0] >= 1:
+                bridge.running = False
+
+        previous_disabled = GLOBAL_STATE.status_disabled
+        GLOBAL_STATE.status_disabled = status_disabled
+        try:
+            with mock.patch.object(
+                bridge_module, "take_snapshot", return_value="snapshots/ha_live.jpg"
+            ), mock.patch.object(
+                bridge_module,
+                "detect_garage_status",
+                side_effect=lambda **kwargs: next(detections),
+            ), mock.patch.object(
+                bridge.wake_event, "wait", side_effect=fake_wait
+            ):
+                bridge.run()
+        finally:
+            GLOBAL_STATE.status_disabled = previous_disabled
+        return bridge
+
+    def test_mid_travel_publishes_position_and_no_undeclared_state(self):
+        """Mid-travel publishes POSITION and stays online, but publishes no STATE.
+
+        The state machine maps a door only near the endpoints: driven with a
+        fixed 42% it stays ha_state=None for hundreds of consecutive valid
+        frames. Mid-travel is therefore the steady state for a moving door,
+        not a cold-start edge case, and the gate has to hold for the whole
+        journey.
+
+        So a mid-travel frame must publish the position (the sensor is useless
+        if it goes dark while the door moves) and must not publish STATE:
+        "unknown" is not one of the cover's declared state values
+        (open/opening/closed/closing) and has no Home Assistant mapping.
+        Availability keys on evidence rather than on the mapping, so the cover
+        stays online for the whole journey.
+        """
+        bridge = self._run_one_frame(_detection(valid=True, open_percent=42))
+        published = dict(bridge.client.published)
+
+        assert published[POSITION_TOPIC] == "42"
+        assert STATE_TOPIC not in published
+        assert published[DOOR_AVAILABILITY_TOPIC] == "online"
+
+    def test_no_evidence_takes_the_cover_offline(self):
+        """Before any valid detection the cover is unavailable, not merely silent.
+
+        With no evidence there is no position to publish either, so an
+        unavailable cover is the honest representation: the last retained
+        state stays behind it rather than being replaced by a fabrication.
+        """
+        bridge = self._run_one_frame(_detection(valid=False))
+        published = dict(bridge.client.published)
+
+        assert STATE_TOPIC not in published
+        assert POSITION_TOPIC not in published
+        assert published[DOOR_AVAILABILITY_TOPIC] == "offline"
+
+    def test_diagnostics_payload_carries_exactly_the_six_health_fields(self):
+        """The diagnostics sensor reports bridge health on every frame.
+
+        Mid-travel is the frame used here because it is the case that proves
+        the sensor is bridge-wide rather than door-scoped: the cover has no
+        mapped state at all, yet diagnostics still reports. The field set is
+        pinned exactly, so a seventh field cannot ride along unnoticed.
+        """
+        bridge = self._run_one_frame(_detection(valid=True, open_percent=42))
+        published = dict(bridge.client.published)
+        diagnostics = json.loads(published[DIAGNOSTICS_TOPIC])
+        assert set(diagnostics) == {
+            "door_state",
+            "stale",
+            "degraded",
+            "fault",
+            "detection_rate",
+            "last_confirmed_at",
+        }
 
     def test_status_disabled_still_overrides(self):
         """The disabled override applies after the state machine, not before."""

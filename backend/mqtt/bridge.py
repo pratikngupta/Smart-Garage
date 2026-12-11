@@ -40,6 +40,8 @@ from .config import (
     DEFAULT_TRIGGER_BUTTON,
     DEFAULT_WEB_ENABLED,
     DEFAULT_WEB_PORT,
+    DIAGNOSTICS_TOPIC,
+    DOOR_AVAILABILITY_TOPIC,
     IDLE_INTERVAL,
     IMAGE_TOPIC,
     INFERENCE_TOPIC,
@@ -82,6 +84,19 @@ _RULER_KEYS = (
     "motion_deadband_percent",
     "position_window",
 )
+
+
+# Sentinel for "the state machine has no state the cover can express". The
+# cover declares only open/opening/closed/closing, so this value is never
+# published to STATE_TOPIC: Home Assistant has no mapping for it. Keyed on the
+# RESOLVED ha_state, not on door_state.ha_state, because _resolve_publish
+# applies the status_disabled override last: a disabled door resolves to
+# "closed" even while the machine itself has nothing to map.
+#
+# This is not a cold-start-only condition. The machine only maps near the
+# endpoints, so a door anywhere between them stays unmapped for its whole
+# journey; nothing here may treat it as "no evidence".
+UNMAPPED_STATE = "unknown"
 
 
 class HomeAssistantMQTTBridge:
@@ -180,8 +195,9 @@ class HomeAssistantMQTTBridge:
         command window and the miss ladder) on any save at all.
 
         An unusable calibration is rejected rather than propagated: a
-        hand-edited calibration.json can misorder the stall invariant, which
-        DoorStateConfig.from_calibration raises ValueError on, and this runs
+        hand-edited calibration.json can misorder the stall invariant or hold
+        a value of the wrong type, and DoorStateConfig.from_calibration raises
+        ValueError or TypeError on those, and this runs
         every frame from a poll loop with no generic per-frame handler. Letting
         it escape would kill the tracking thread for good, so the previous
         ruler is kept and the rejection is reported.
@@ -193,7 +209,10 @@ class HomeAssistantMQTTBridge:
             return
         try:
             state_config = DoorStateConfig.from_calibration(calibration)
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
+            # TypeError covers a hand-edited value of the wrong type (e.g.
+            # "stall_frames": "fast"): the untyped dataclass accepts it, and the
+            # stall comparison raises instead. Same thread-death vector.
             print(
                 f"[!] Calibration change rejected, keeping the previous ruler: {exc}",
                 flush=True,
@@ -509,7 +528,7 @@ class HomeAssistantMQTTBridge:
         The status_disabled override is applied last, after the state machine,
         so a disabled door reports closed at 0% whatever the machine decided.
         """
-        ha_state = door_state.ha_state or "unknown"
+        ha_state = door_state.ha_state or UNMAPPED_STATE
         # Keep the vocabulary the dashboard and HA automations already expect:
         # the machine's "still" and "stalled" both mean nothing is moving.
         motion = (
@@ -590,13 +609,27 @@ class HomeAssistantMQTTBridge:
                 # is closed at 0% on no evidence at all, and while the machine
                 # has no confirmed position (e.g. right after a recalibration
                 # swapped in a fresh one) so no stale pre-ruler position leaks.
-                publish_state = (
-                    (self._seen_valid or GLOBAL_STATE.status_disabled)
-                    and pct is not None
-                )
+                # Availability answers "can this entity tell you anything at
+                # all", so it keys on evidence rather than on whether the state
+                # machine has mapped the door to an endpoint. Mid-travel has no
+                # mapped state for the entire journey, and the cover must not go
+                # unavailable while the door moves.
+                has_evidence = self._seen_valid or GLOBAL_STATE.status_disabled
+
+                # POSITION gates on the position alone. Gating it on endpoint
+                # confirmation would darken the sensor exactly while the door
+                # moves, which is when it matters.
+                publish_position = has_evidence and pct is not None
+                if publish_position:
+                    self.client.publish(
+                        POSITION_TOPIC, payload=str(pct), qos=0, retain=True
+                    )
+
+                # STATE additionally requires a mapped state, so the undeclared
+                # UNMAPPED_STATE is withheld instead of published.
+                publish_state = has_evidence and pct is not None and ha_state != UNMAPPED_STATE
                 if publish_state:
                     self.client.publish(STATE_TOPIC, payload=ha_state, qos=0, retain=True)
-                    self.client.publish(POSITION_TOPIC, payload=str(pct), qos=0, retain=True)
                 self.client.publish(CONFIDENCE_TOPIC, payload=f"{conf:.1f}", qos=0, retain=True)
                 self.client.publish(INFERENCE_TOPIC, payload=f"{inf_ms:.1f}", qos=0, retain=True)
                 self.client.publish(POLL_INTERVAL_TOPIC, payload=f"{sleep_time:.1f}", qos=0, retain=True)
@@ -625,6 +658,30 @@ class HomeAssistantMQTTBridge:
                     "motion_active_cameras": self._motion.active_count,
                 }
                 self.client.publish(ATTRIBUTES_TOPIC, json.dumps(attrs), qos=0, retain=True)
+
+                # Door-scoped availability: offline only when there is no
+                # evidence at all, so the cover can go unavailable
+                # independently of the bridge-wide AVAILABILITY_TOPIC.
+                self.client.publish(
+                    DOOR_AVAILABILITY_TOPIC,
+                    payload="online" if has_evidence else "offline",
+                    qos=1,
+                    retain=True,
+                )
+
+                # Diagnostics health payload. Six fields, exactly the DoorState
+                # health contract; door_state drives value_template as the state.
+                diagnostics = {
+                    "door_state": door_state.state,
+                    "stale": door_state.stale,
+                    "degraded": door_state.degraded,
+                    "fault": door_state.fault,
+                    "detection_rate": door_state.detection_rate,
+                    "last_confirmed_at": door_state.last_confirmed_at,
+                }
+                self.client.publish(
+                    DIAGNOSTICS_TOPIC, json.dumps(diagnostics), qos=0, retain=True
+                )
 
                 # Read annotated camera frame if available
                 img_bytes = None

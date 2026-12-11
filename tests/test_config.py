@@ -34,6 +34,13 @@ class EnvFlagTests(TestCase):
             assert config.env_flag("WEB_DASHBOARD_ENABLED", True) is True
 
 
+class DoorTopicTests(TestCase):
+    def test_door_availability_topic_is_cover_scoped(self):
+        assert config.DOOR_AVAILABILITY_TOPIC == "garage_camera/door/availability"
+        assert config.DOOR_AVAILABILITY_TOPIC != config.AVAILABILITY_TOPIC
+        assert config.DIAGNOSTICS_TOPIC == "garage_camera/door/diagnostics"
+
+
 class DefaultWebEnabledTests(TestCase):
     def test_module_default_is_false_when_env_unset(self):
         env = {k: v for k, v in os.environ.items() if k != "WEB_DASHBOARD_ENABLED"}
