@@ -669,10 +669,11 @@ class BridgeDoorStateIntegrationTests(TestCase):
 class DeadCameraAvailabilityTests(TestCase):
     """A dead camera must reach the cover's availability topic.
 
-    The snapshot-failure path continues before _track_frame, so no Observation
-    is produced and the state machine's miss ladder never sees the failure:
-    whatever the ladder does, it cannot carry this. The bridge keeps its own
-    consecutive-failure counter instead, and a single transient blip must not
+    The failure path now feeds the state machine a miss observation, so the
+    miss ladder does see a dead camera -- but it fires on every miss (camera
+    failure or detection miss alike) and so cannot carry this policy:
+    availability stays counter-driven. The bridge keeps its own
+    consecutive-failure counter for that, and a single transient blip must not
     flap the cover.
     """
 

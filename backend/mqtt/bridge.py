@@ -108,8 +108,11 @@ UNMAPPED_STATE = "unknown"
 # roughly nine seconds of dead camera: enough to ride out a single transient
 # blip without flapping the cover, short enough that a persistently dead camera
 # does not keep reporting a stale position for long. The state machine's miss
-# ladder cannot carry this: the snapshot path continues before _track_frame, so
-# no Observation is ever produced and the ladder never sees the failure.
+# ladder does see a dead camera now (the failure path feeds it a miss
+# observation), but it cannot carry this policy: the ladder fires on every
+# miss -- camera failure or detection miss alike -- so it never counts
+# consecutive snapshot failures or flips back online on the first success the
+# way this counter does.
 SNAPSHOT_FAILURE_LIMIT = 3
 
 
@@ -190,9 +193,10 @@ class HomeAssistantMQTTBridge:
         # valid detection would fabricate "closed" at 0%.
         self._seen_valid = False
         # Consecutive snapshot failures, the give-up policy behind the cover's
-        # availability topic. The state machine cannot count these: the snapshot
-        # path continues before _track_frame, so no Observation is produced and
-        # its miss ladder never fires.
+        # availability topic. The state machine cannot count these: its miss
+        # ladder now fires on a camera failure, but it also fires on detection
+        # misses and has no notion of consecutive snapshot failures, so this
+        # counter remains the only thing that can drive availability.
         self._consecutive_snapshot_failures = 0
 
         # Set configured polling frequencies on GLOBAL_STATE for web dashboard
@@ -790,9 +794,11 @@ class HomeAssistantMQTTBridge:
                 # the consecutive-snapshot-failure counter (see
                 # _note_snapshot_failure), which flips this topic offline on the
                 # SNAPSHOT_FAILURE_LIMIT'th failure and back on the first success.
-                # The state machine's miss ladder cannot carry it: the snapshot
-                # path continues before _track_frame, so no Observation is ever
-                # produced and the ladder never sees the failure. The LWT covers
+                # The state machine's miss ladder cannot carry it: the ladder
+                # does see a dead camera now (the failure path feeds it a miss
+                # observation), but it fires on every miss -- camera failure or
+                # detection miss alike -- so it does not count consecutive
+                # snapshot failures the way this topic needs. The LWT covers
                 # process death only.
                 has_evidence = self._has_evidence()
 
