@@ -181,18 +181,20 @@ class TriggerEndpointTests(unittest.TestCase):
             web.GLOBAL_STATE, "trigger_fast_polling"
         ):
             result = web.trigger_endpoint()
+            elapsed = time.monotonic() - started
+            # The press really did run off-thread (not skipped): wait for it
+            # to finish while the patch is still active, so the worker runs
+            # against the fake post and the thread is idle before the test
+            # ends. (elapsed is captured here too: the waits below keep the
+            # patch open past the endpoint's return.)
+            assert press_started.wait(timeout=5), "HA press never started"
+            assert press_slept.wait(timeout=5), "HA press never completed"
 
-        elapsed = time.monotonic() - started
         payload = _payload(result)
         # The endpoint returned promptly even though the HA POST sleeps 1.5s:
         # the press runs on the TaskRunner, not the server thread.
         assert elapsed < 1.0, f"endpoint blocked on HA for {elapsed:.2f}s"
         assert payload["success"] is True, payload
-
-        # The press really did run off-thread (not skipped): wait for it to
-        # finish so the worker thread is idle before the test ends.
-        assert press_started.wait(timeout=5), "HA press never started"
-        assert press_slept.wait(timeout=5), "HA press never completed"
 
 
 if __name__ == "__main__":

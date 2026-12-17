@@ -880,7 +880,10 @@ class CommandMailboxHandoffTests(TestCase):
     """
 
     def _bridge(self):
-        bridge = HomeAssistantMQTTBridge(enable_web=False)
+        # ha_url/ha_token default from the environment, so pin them empty
+        # (mirrors OffThreadExternalCallTests._bridge): a stray HA_URL must
+        # not let these tests reach the real HA endpoint.
+        bridge = HomeAssistantMQTTBridge(enable_web=False, ha_url="", ha_token="")
         bridge.client = FakeMQTTClient()
         return bridge
 
