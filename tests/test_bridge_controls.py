@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from unittest import TestCase, mock
 
@@ -30,7 +31,7 @@ from backend.mqtt.config import (
 )
 from backend.state import GLOBAL_STATE
 from backend.vision import detector
-from backend.vision.door_state import DoorState
+from backend.vision.door_state import Command, DoorState
 
 
 class FakeMQTTClient:
@@ -776,6 +777,95 @@ class DeadCameraAvailabilityTests(TestCase):
             "online",
         ]
         assert bridge._consecutive_snapshot_failures == 0
+
+
+class CameraFailureMissLadderTests(TestCase):
+    """A camera failure must reach the state machine, and must not eat commands.
+
+    The snapshot-failure path used to continue before the state machine, so
+    the miss ladder and health window never saw a dead camera. It now feeds
+    the machine a miss observation. The two mechanisms stay independent and
+    both run: the SNAPSHOT_FAILURE_LIMIT counter still owns
+    DOOR_AVAILABILITY_TOPIC (counter-driven, not ladder-driven), and the
+    ladder only gates per-frame state. The mailbox is deliberately NOT
+    drained on a failure frame: a command issued during an outage is held,
+    not consumed, and applies on the first recovered frame.
+    """
+
+    def _drive_snapshot_outcomes(self, outcomes):
+        """Run the poll loop over ``outcomes`` via the existing driver.
+
+        DeadCameraAvailabilityTests._bridge_over_snapshot_outcomes builds and
+        runs its own bridge and never reads ``self``, so calling it unbound
+        on this test's ``self`` is safe.
+        """
+        return DeadCameraAvailabilityTests._bridge_over_snapshot_outcomes(self, outcomes)
+
+    def test_camera_failure_feeds_the_miss_ladder(self):
+        """One failing frame must leave one miss on the ladder and one False."""
+        bridge = self._drive_snapshot_outcomes(["fail"])
+        assert bridge._state_machine._miss_count == 1
+        assert bridge._state_machine._health[-1] is False
+
+    def test_camera_failure_does_not_touch_availability_counter(self):
+        """Both mechanisms ran: the counter counted, the ladder saw a miss.
+
+        The state-machine call on the failure path must not leak into the
+        SNAPSHOT_FAILURE_LIMIT counter: one failure leaves the counter at
+        exactly 1 (unchanged behavior), while the machine also sees a miss.
+        """
+        bridge = self._drive_snapshot_outcomes(["fail"])
+        assert bridge._consecutive_snapshot_failures == 1
+        assert bridge._state_machine._miss_count == 1
+
+    def test_command_during_camera_outage_applies_on_recovery(self):
+        """Review Focus #1: a command issued during an outage is held, not lost.
+
+        The failure frame must not drain the mailbox -- the OPEN queued while
+        the camera is down has to survive the failing frame -- and the first
+        recovered frame must consume it.
+        """
+        open_command = Command(kind="open", direction="opening", at=time.monotonic())
+        pending_after_the_failure = []
+        original_note_success = HomeAssistantMQTTBridge._note_snapshot_success
+
+        def queue_command_before_the_loop(bridge):
+            # The operator issues OPEN while the camera is down: the command
+            # is in the mailbox before the first (failing) frame runs.
+            # _start_web_server is the only pre-loop hook in run() that the
+            # loop driver does not patch.
+            bridge._command_mailbox.submit(open_command)
+            return None
+
+        def record_before_the_recovery_frame_drains(bridge):
+            # _note_snapshot_success runs on the recovery frame, after the
+            # snapshot succeeded and before _track_frame drains the mailbox:
+            # whatever still sits in the mailbox is what the failure frame
+            # left behind. Single-threaded test, so reading the slot directly
+            # is a safe non-consuming peek.
+            pending_after_the_failure.append(bridge._command_mailbox._item)
+            original_note_success(bridge)
+
+        with mock.patch.object(
+            HomeAssistantMQTTBridge,
+            "_start_web_server",
+            autospec=True,
+            side_effect=queue_command_before_the_loop,
+        ), mock.patch.object(
+            HomeAssistantMQTTBridge,
+            "_note_snapshot_success",
+            autospec=True,
+            side_effect=record_before_the_recovery_frame_drains,
+        ):
+            bridge = self._drive_snapshot_outcomes(["fail", "ok"])
+
+        # The failure frame must not have consumed the queued command...
+        assert pending_after_the_failure == [open_command], (
+            "the failure frame drained the mailbox; the queued command was "
+            "consumed during the outage instead of being held"
+        )
+        # ...and the recovered frame must have consumed it.
+        assert bridge._command_mailbox.drain() is None
 
 
 class CommandMailboxHandoffTests(TestCase):

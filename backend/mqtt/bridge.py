@@ -717,6 +717,22 @@ class HomeAssistantMQTTBridge:
                     # before it are not comparable to positions after it.
                     self._estimator.reset()
                     self._note_snapshot_failure(t_now)
+                    # Camera health reaches the state machine: this miss
+                    # observation feeds the miss ladder and the rolling
+                    # health window, which never saw a dead camera while this
+                    # path continued before _track_frame. The two mechanisms
+                    # are independent and both run here: the
+                    # SNAPSHOT_FAILURE_LIMIT counter above still owns
+                    # DOOR_AVAILABILITY_TOPIC (counter-driven, not
+                    # ladder-driven), and the ladder only gates per-frame
+                    # state. The mailbox is deliberately NOT drained on this
+                    # frame: a command issued during the outage is held,
+                    # not consumed, and applies on the first recovered frame.
+                    self._state_machine.update(
+                        Observation(valid=False, camera_ok=False, position_pct=None,
+                                    now=time.monotonic()),
+                        None,
+                    )
                     time.sleep(IDLE_INTERVAL)
                     continue
                 self._note_snapshot_success()
