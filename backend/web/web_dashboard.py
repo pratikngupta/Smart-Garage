@@ -22,15 +22,22 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from backend.mqtt.calibration import compute_closed_updates, compute_open_updates
+from backend.mqtt.config import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, IDLE_INTERVAL, MOVING_INTERVAL, is_fast_mode
+from backend.resilience.offthread import TaskRunner
+from backend.resilience.retry import retry_call
+from backend.state import GLOBAL_STATE, generate_standby_frame
 from backend.vision.detector import (
     detect_garage_status,
     find_aruco_marker,
     load_calibration,
     save_calibration,
 )
-from backend.mqtt.config import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, IDLE_INTERVAL, MOVING_INTERVAL, is_fast_mode
-from backend.state import GLOBAL_STATE, generate_standby_frame
 from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
+
+# Off-thread runner for the HA button press: /api/trigger must not block on
+# Home Assistant (a 5s timeout would stall the server thread).
+_HA_PRESS_RUNNER = TaskRunner()
 
 
 @asynccontextmanager
@@ -83,7 +90,9 @@ def get_snapshot():
 def scan_endpoint():
     """Forces an immediate camera snapshot capture and detection run."""
     try:
-        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
+        # Dedicated filename: ha_live.jpg is the tracking loop's frame and
+        # must not race with a web-triggered scan.
+        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_web_scan.jpg", timeout=5)
         res = detect_garage_status(
             img_path,
             annotate=True,
@@ -97,6 +106,44 @@ def scan_endpoint():
         return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
 
 
+def _ha_button_press(ha_url: str, ha_token: str, ha_button: str) -> None:
+    """Press the HA button with bounded retry on transient failures.
+
+    Transient failures (timeout, connection error, HTTP >= 500) raise
+    RuntimeError so retry_call can rerun them; a 4xx is permanent — a bad
+    token will not fix itself — so it is reported loudly and not retried.
+    Mirrors bridge.trigger_garage_button's predicate.
+    """
+    import requests
+
+    def press() -> None:
+        api_url = f"{ha_url.rstrip('/')}/api/services/button/press"
+        headers = {
+            "Authorization": f"Bearer {ha_token}",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = requests.post(api_url, headers=headers, json={"entity_id": ha_button}, timeout=5)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as err:
+            # Transient: the endpoint may answer on the next attempt.
+            raise RuntimeError(f"HA button press failed: {err}") from err
+        if resp.status_code >= 500:
+            # Transient: the peer may be restarting or overloaded.
+            raise RuntimeError(f"HA button press got HTTP {resp.status_code}: {resp.text}")
+        if resp.status_code == 200:
+            return
+        # Anything else short of 500 (4xx in particular) is permanent:
+        # retrying cannot fix a bad token or a wrong entity. Report
+        # loudly and do not retry.
+        print(
+            f"HA button press got HTTP {resp.status_code}: {resp.text} "
+            "(permanent failure; not retrying)",
+            file=sys.stderr,
+        )
+
+    retry_call(press, retry_on=lambda e: isinstance(e, RuntimeError))
+
+
 @app.post("/api/trigger")
 def trigger_endpoint():
     """Triggers garage door actuator and switches to fast polling mode."""
@@ -108,21 +155,17 @@ def trigger_endpoint():
     ha_button = os.environ.get("HA_TRIGGER_BUTTON", "button.garage_smart_garage_garage_door_trigger")
 
     if ha_url and ha_token:
-        try:
-            import requests
-
-            requests.post(
-                f"{ha_url.rstrip('/')}/api/services/button/press",
-                headers={"Authorization": f"Bearer {ha_token}", "Content-Type": "application/json"},
-                json={"entity_id": ha_button},
-                timeout=5,
-            )
-            return {
-                "success": True,
-                "message": f"Button {ha_button} pressed via HA API. Fast tracking enabled for {fast_duration:.0f}s.",
-            }
-        except Exception as e:
-            return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
+        # The press runs on the runner thread with bounded retry: the
+        # endpoint returns without blocking on Home Assistant. Failures are
+        # reported loudly on the worker (TaskRunner contract), not here.
+        _HA_PRESS_RUNNER.submit(
+            lambda: _ha_button_press(ha_url, ha_token, ha_button),
+            on_error=lambda e: print(f"[!] HA button press failed: {e}", file=sys.stderr),
+        )
+        return {
+            "success": True,
+            "message": f"Button {ha_button} pressed via HA API. Fast tracking enabled for {fast_duration:.0f}s.",
+        }
 
     return {
         "success": True,
@@ -202,36 +245,18 @@ async def update_calibration_endpoint(request: Request):
 def capture_closed_endpoint():
     """Captures a live snapshot, detects ArUco marker, and sets CLOSED position & corridor."""
     try:
-        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
+        # Dedicated filename: ha_live.jpg is the tracking loop's frame and
+        # must not race with a web calibration capture.
+        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_web_calibrate.jpg", timeout=5)
         img = cv2.imread(str(img_path))
         if img is None:
             return JSONResponse(status_code=500, content={"success": False, "error": "Camera frame read error"})
 
-        marker = find_aruco_marker(img)
-        if marker is None:
-            return JSONResponse(status_code=400, content={"success": False, "error": "No ArUco marker ID 0 found in frame!"})
+        try:
+            updates = compute_closed_updates(img)
+        except ValueError as err:
+            return JSONResponse(status_code=400, content={"success": False, "error": str(err)})
 
-        h_img, w_img = img.shape[:2]
-        cx = marker["center_x"]
-        cy = marker["center_y"]
-        tag_w = marker["width"]
-
-        margin_px = max(250, int(tag_w * 4.0))
-        x_min = max(0.05, round((cx - margin_px) / float(w_img), 3))
-        x_max = min(0.95, round((cx + margin_px) / float(w_img), 3))
-        y_max = min(0.98, round((cy + int(tag_w * 1.5)) / float(h_img), 3))
-
-        updates = {
-            "reference_resolution": [w_img, h_img],
-            "y_closed": cy,
-            "corridor_x_min_ratio": x_min,
-            "corridor_x_max_ratio": x_max,
-            "corridor_y_max_ratio": y_max,
-            "door_frame_left": max(50, cx - int(tag_w * 8.0)),
-            "door_frame_right": min(w_img - 50, cx + int(tag_w * 8.0)),
-            "door_frame_floor": min(h_img - 20, cy + int(tag_w * 1.5)),
-            "marker_width_px": tag_w,
-        }
         new_calib = save_calibration(updates)
 
         # Trigger re-scan with new calibration
@@ -249,22 +274,21 @@ def capture_closed_endpoint():
 def capture_open_endpoint():
     """Captures a live snapshot and sets OPEN limit."""
     try:
-        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_live.jpg", timeout=5)
+        # Dedicated filename: ha_live.jpg is the tracking loop's frame and
+        # must not race with a web calibration capture.
+        img_path = take_snapshot(output_dir="snapshots", custom_filename="ha_web_calibrate.jpg", timeout=5)
         img = cv2.imread(str(img_path))
+        if img is None:
+            return JSONResponse(status_code=500, content={"success": False, "error": "Camera frame read error"})
+
         calib = load_calibration()
-        y_closed = calib.get("y_closed", 796)
+        # Never fabricate a baseline: an undecodable frame or a missing
+        # marker is a clean calibration failure, not a made-up y_open.
+        try:
+            updates = compute_open_updates(img, calib)
+        except ValueError as err:
+            return JSONResponse(status_code=400, content={"success": False, "error": str(err)})
 
-        y_open = max(180, int(y_closed - 550))
-        if img is not None:
-            marker = find_aruco_marker(img)
-            if marker is not None:
-                y_open = marker["center_y"]
-
-        updates = {
-            "y_open": y_open,
-            "corridor_y_min_ratio": max(0.05, round(y_open / 1296.0 - 0.05, 3)),
-            "door_frame_header": y_open,
-        }
         new_calib = save_calibration(updates)
 
         res = detect_garage_status(img_path, annotate=True, output_annotated_path="snapshots/ha_latest_annotated.jpg")

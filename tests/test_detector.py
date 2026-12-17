@@ -351,7 +351,14 @@ class CalibrationRecordsMarkerWidthTests(unittest.TestCase):
         assert saved[0]["marker_width_px"] == self.MARKER["width"]
 
     def test_dashboard_capture_closed_records_marker_width(self):
-        """backend/web/web_dashboard.py capture-closed records the marker width."""
+        """backend/web/web_dashboard.py capture-closed records the marker width.
+
+        The endpoint delegates to the shared compute_closed_updates, so the
+        marker stub is pinned on the calibration module (where the helper
+        looks it up), not on the web module.
+        """
+        from backend.mqtt import calibration
+
         web = import_web_dashboard()
 
         saved = []
@@ -363,7 +370,7 @@ class CalibrationRecordsMarkerWidthTests(unittest.TestCase):
         ), mock.patch.object(
             web, "cv2", fake_cv2
         ), mock.patch.object(
-            web, "find_aruco_marker", return_value=dict(self.MARKER)
+            calibration, "find_aruco_marker", return_value=dict(self.MARKER)
         ), mock.patch.object(
             web, "save_calibration", side_effect=lambda u: saved.append(u)
         ), mock.patch.object(
@@ -375,6 +382,9 @@ class CalibrationRecordsMarkerWidthTests(unittest.TestCase):
 
         # capture_closed_endpoint swallows every exception into a JSONResponse,
         # so a broken stub would otherwise hide behind an empty `saved`.
+        # The success path returns a plain dict; anything else means the
+        # handler took its failure branch.
+        assert isinstance(result, dict), f"handler did not return a dict: {result}"
         assert result["success"] is True, result
         assert len(saved) == 1, f"handler did not reach save_calibration: {saved}"
         assert saved[0]["marker_width_px"] == self.MARKER["width"]
