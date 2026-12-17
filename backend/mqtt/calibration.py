@@ -20,7 +20,9 @@ def calibrate_closed(client, webhook_url: str, wake_event) -> None:
         img_path = take_snapshot(
             base_url=webhook_url,
             output_dir="snapshots",
-            custom_filename="ha_live.jpg",
+            # Dedicated filename: ha_live.jpg is the tracking loop's frame and
+            # must not race with a calibration capture.
+            custom_filename="ha_calibrate.jpg",
             timeout=5,
         )
         img = cv2.imread(str(img_path))
@@ -49,6 +51,21 @@ def calibrate_closed(client, webhook_url: str, wake_event) -> None:
         cx = marker["center_x"]
         cy = marker["center_y"]
         tag_w = marker["width"]
+
+        # A marker outside the frame or with a nonpositive width is a garbage
+        # detection; writing it would poison the closed baseline.
+        if not (0 <= cy < h_img) or tag_w <= 0:
+            err_msg = (
+                "ArUco marker invalid for closed calibration "
+                f"(center_y={cy}, frame_height={h_img}, width={tag_w})"
+            )
+            print(f"[!] {err_msg}", file=sys.stderr)
+            client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": False, "error": err_msg, "action": "calibrate_closed"}),
+                qos=1,
+            )
+            return
 
         margin_px = max(250, int(tag_w * 4.0))
         x_min = max(0.05, round((cx - margin_px) / float(w_img), 3))
@@ -85,27 +102,39 @@ def calibrate_closed(client, webhook_url: str, wake_event) -> None:
 
 
 def calibrate_open(client, webhook_url: str, wake_event) -> None:
-    """Captures frame, detects ArUco marker or calculates ceiling limit, updates open baseline."""
+    """Captures frame, detects ArUco marker, updates open baseline."""
     try:
         img_path = take_snapshot(
             base_url=webhook_url,
             output_dir="snapshots",
-            custom_filename="ha_live.jpg",
+            # Dedicated filename: ha_live.jpg is the tracking loop's frame and
+            # must not race with a calibration capture.
+            custom_filename="ha_calibrate.jpg",
             timeout=5,
         )
         img = cv2.imread(str(img_path))
         calib = load_calibration()
         y_closed = calib.get("y_closed", 796)
 
-        y_open = max(180, int(y_closed - 550))
-        if img is not None:
-            marker = find_aruco_marker(img)
-            if marker is not None:
-                y_open = marker["center_y"]
+        # Never fabricate a baseline: an undecodable frame or a missing marker
+        # is a clean calibration failure, not a made-up y_open.
+        marker = find_aruco_marker(img) if img is not None else None
+        if img is None or marker is None:
+            err_msg = "No ArUco marker ID 0 found in frame for open calibration"
+            print(f"[!] {err_msg}", file=sys.stderr)
+            client.publish(
+                CALIBRATE_RESULT_TOPIC,
+                json.dumps({"success": False, "error": err_msg, "action": "calibrate_open"}),
+                qos=1,
+            )
+            return
+
+        h_img = img.shape[0]
+        y_open = marker["center_y"]
 
         updates = {
             "y_open": y_open,
-            "corridor_y_min_ratio": max(0.05, round(y_open / 1296.0 - 0.05, 3)),
+            "corridor_y_min_ratio": max(0.05, round(y_open / float(h_img) - 0.05, 3)),
             "door_frame_header": y_open,
         }
         save_calibration(updates)
