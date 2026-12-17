@@ -353,6 +353,9 @@ def run_standalone_updater(webhook_url: str = DEFAULT_WEBHOOK_URL, poll_interval
     print(f"[Dashboard Background Updater] Starting loop with camera {webhook_url}...", flush=True)
     temp_annotated = Path("snapshots/ha_latest_annotated.jpg")
     last_pct = None
+    # Seed motion: the post-try reference below must stay bound even if the
+    # first iteration raises before the try-block assigns it.
+    motion = "stationary"
 
     idle_interval = float(os.environ.get("POLL_INTERVAL_IDLE", str(poll_interval)))
     moving_interval = float(os.environ.get("POLL_INTERVAL_MOVING", "0.8"))
