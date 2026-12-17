@@ -771,3 +771,53 @@ class DeadCameraAvailabilityTests(TestCase):
             "online",
         ]
         assert bridge._consecutive_snapshot_failures == 0
+
+
+class CommandMailboxHandoffTests(TestCase):
+    """The MQTT thread and the poll loop must not lose a command between them.
+
+    The old single-slot ``_pending_command`` was read-then-cleared in two
+    unsynchronized steps by _track_frame, so a command submitted between the
+    read and the clear was silently dropped. The Mailbox puts submit and drain
+    under one lock: the newest submission wins and drain is atomic, so no
+    command can fall into that window.
+    """
+
+    def _bridge(self):
+        bridge = HomeAssistantMQTTBridge(enable_web=False)
+        bridge.client = FakeMQTTClient()
+        return bridge
+
+    def test_on_message_open_submits_a_command_to_the_mailbox(self):
+        bridge = self._bridge()
+        # COMMAND_TOPIC carries the OPEN payload through the command branch.
+        # (TRIGGER_TOPIC would not do: the "trigger" in topic branch fires
+        # afterwards and overwrites the open command with a trigger command.)
+        bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
+        command = bridge._command_mailbox.drain()
+        assert command is not None, "the OPEN command never reached the mailbox"
+        assert command.kind == "open"
+        assert command.direction == "opening"
+        # Drain takes the slot: a second drain must find nothing.
+        assert bridge._command_mailbox.drain() is None
+
+    def test_last_command_wins_across_the_read_clear_window(self):
+        """Two commands queued before the loop drains: the newest must survive.
+
+        This is the window the old slot lost commands in: a STOP arriving
+        while an OPEN is still pending must not be dropped, and the loop must
+        act on the newest intent.
+        """
+        bridge = self._bridge()
+        bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
+        bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "STOP"))
+        command = bridge._command_mailbox.drain()
+        assert command is not None, "the queued command vanished instead of winning"
+        assert command.kind == "stop"
+
+    def test_track_frame_consumes_exactly_one_command(self):
+        bridge = self._bridge()
+        bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
+        bridge._track_frame(_detection(valid=True, open_percent=42))
+        # The frame drained the command; the slot must not hand it out twice.
+        assert bridge._command_mailbox.drain() is None

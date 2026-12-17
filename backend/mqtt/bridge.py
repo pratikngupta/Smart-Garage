@@ -9,6 +9,7 @@ from pathlib import Path
 import paho.mqtt.client as mqtt
 import requests
 
+from backend.resilience.mailbox import Mailbox
 from backend.state import GLOBAL_STATE
 from backend.vision.detector import detect_garage_status, load_calibration, save_calibration
 from backend.vision.door_state import (
@@ -173,8 +174,11 @@ class HomeAssistantMQTTBridge:
         self._state_machine = DoorStateMachine(self._state_config)
         self._estimator = PositionEstimator(window=_position_window(self._calibration))
         # Operator intent waiting to be handed to the state machine; the poll
-        # loop consumes and clears it each frame.
-        self._pending_command: Command | None = None
+        # loop drains it each frame. The Mailbox closes the read-clear race:
+        # the MQTT thread submits and the loop thread drains under one lock,
+        # so a command arriving between the read and the clear can no longer
+        # be lost. Last submission wins, matching the old slot's intent.
+        self._command_mailbox = Mailbox()
         # Cold start has no position to report yet: publishing before the first
         # valid detection would fabricate "closed" at 0%.
         self._seen_valid = False
@@ -470,8 +474,8 @@ class HomeAssistantMQTTBridge:
             # Set commanded state immediately so Home Assistant UI does not snap back during motor startup delay
             if payload in ["OPEN", "OPENING"]:
                 self.current_state = "opening"
-                self._pending_command = Command(
-                    kind="open", direction="opening", at=time.monotonic()
+                self._command_mailbox.submit(
+                    Command(kind="open", direction="opening", at=time.monotonic())
                 )
                 self.client.publish(STATE_TOPIC, payload="opening", qos=0, retain=True)
                 if self.enable_web:
@@ -480,8 +484,8 @@ class HomeAssistantMQTTBridge:
                     GLOBAL_STATE.broadcast_ws()
             elif payload in ["CLOSE", "CLOSING"]:
                 self.current_state = "closing"
-                self._pending_command = Command(
-                    kind="close", direction="closing", at=time.monotonic()
+                self._command_mailbox.submit(
+                    Command(kind="close", direction="closing", at=time.monotonic())
                 )
                 self.client.publish(STATE_TOPIC, payload="closing", qos=0, retain=True)
                 if self.enable_web:
@@ -489,7 +493,7 @@ class HomeAssistantMQTTBridge:
                     GLOBAL_STATE.status = "CLOSING"
                     GLOBAL_STATE.broadcast_ws()
             elif payload == "STOP":
-                self._pending_command = Command(kind="stop", at=time.monotonic())
+                self._command_mailbox.submit(Command(kind="stop", at=time.monotonic()))
                 self.current_state = (
                     "open"
                     if self.current_pct > self._state_config.closed_deadband_percent
@@ -511,7 +515,7 @@ class HomeAssistantMQTTBridge:
                     if self.current_state in ["opening", "closing"]:
                         self.trigger_garage_button()
             elif "trigger" in topic:
-                self._pending_command = Command(kind="trigger", at=time.monotonic())
+                self._command_mailbox.submit(Command(kind="trigger", at=time.monotonic()))
                 print(f"[*] Button trigger notification received on {topic}. Fast tracking active.", flush=True)
         except Exception as e:
             print(f"Error processing command {msg.payload}: {e}", file=sys.stderr)
@@ -607,8 +611,9 @@ class HomeAssistantMQTTBridge:
         valid = bool(res.get("valid", False))
         self._seen_valid = self._seen_valid or valid
 
-        command = self._pending_command
-        self._pending_command = None
+        # One atomic read-and-clear: a command submitted by the MQTT thread
+        # after this drain is kept for the next frame, never overwritten.
+        command = self._command_mailbox.drain()
         door_state = self._state_machine.update(
             Observation(
                 valid=valid,
