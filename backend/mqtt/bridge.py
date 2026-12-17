@@ -1,4 +1,5 @@
 """HomeAssistantMQTTBridge - MQTT command handling, door tracking loop, HA publishing."""
+import contextlib
 import json
 import sys
 import threading
@@ -10,6 +11,8 @@ import paho.mqtt.client as mqtt
 import requests
 
 from backend.resilience.mailbox import Mailbox
+from backend.resilience.offthread import TaskRunner
+from backend.resilience.retry import retry_call
 from backend.state import GLOBAL_STATE
 from backend.vision.detector import detect_garage_status, load_calibration, save_calibration
 from backend.vision.door_state import (
@@ -179,6 +182,10 @@ class HomeAssistantMQTTBridge:
         # so a command arriving between the read and the clear can no longer
         # be lost. Last submission wins, matching the old slot's intent.
         self._command_mailbox = Mailbox()
+        # Blocking external calls (the HA garage button press, the calibration
+        # handlers) run here instead of on the MQTT callback thread: one slow
+        # peer must not delay every other command. One worker serializes them.
+        self._task_runner = TaskRunner()
         # Cold start has no position to report yet: publishing before the first
         # valid detection would fabricate "closed" at 0%.
         self._seen_valid = False
@@ -454,12 +461,18 @@ class HomeAssistantMQTTBridge:
 
             if topic == CALIBRATE_CLOSED_TOPIC:
                 print("[*] Calibrate CLOSED triggered via MQTT.", flush=True)
-                cal.calibrate_closed(self.client, self.webhook_url, self.wake_event)
+                # Off the callback thread: the handler blocks on a snapshot
+                # fetch, and one slow camera must not delay other commands.
+                self._task_runner.submit(
+                    lambda: cal.calibrate_closed(self.client, self.webhook_url, self.wake_event)
+                )
                 return
 
             if topic == CALIBRATE_OPEN_TOPIC:
                 print("[*] Calibrate OPEN triggered via MQTT.", flush=True)
-                cal.calibrate_open(self.client, self.webhook_url, self.wake_event)
+                self._task_runner.submit(
+                    lambda: cal.calibrate_open(self.client, self.webhook_url, self.wake_event)
+                )
                 return
 
             if topic == STATUS_DISABLED_SET_TOPIC:
@@ -501,19 +514,21 @@ class HomeAssistantMQTTBridge:
                 )
 
             if topic == COMMAND_TOPIC:
+                # The current_pct guards stay on the callback thread (they
+                # read bridge state); the blocking HA press moves off it.
                 if payload == "OPEN":
                     if self.current_pct < 90:
-                        self.trigger_garage_button()
+                        self._task_runner.submit(lambda: self.trigger_garage_button())
                     else:
                         print("Door is already open/opening; ignoring OPEN command.", flush=True)
                 elif payload == "CLOSE":
                     if self.current_pct > 10:
-                        self.trigger_garage_button()
+                        self._task_runner.submit(lambda: self.trigger_garage_button())
                     else:
                         print("Door is already closed/closing; ignoring CLOSE command.", flush=True)
                 elif payload == "STOP":
                     if self.current_state in ["opening", "closing"]:
-                        self.trigger_garage_button()
+                        self._task_runner.submit(lambda: self.trigger_garage_button())
             elif "trigger" in topic:
                 self._command_mailbox.submit(Command(kind="trigger", at=time.monotonic()))
                 print(f"[*] Button trigger notification received on {topic}. Fast tracking active.", flush=True)
@@ -533,27 +548,47 @@ class HomeAssistantMQTTBridge:
             print(f"[!] Error setting status_disabled: {err}", file=sys.stderr)
 
     def trigger_garage_button(self):
-        """Triggers the garage door button in Home Assistant if configured."""
+        """Triggers the garage door button in Home Assistant if configured.
+
+        Transient failures (timeout, connection error, HTTP >= 500) raise
+        RuntimeError so retry_call can rerun them. A 4xx is permanent -- a
+        bad token or entity fails every attempt identically -- so it is
+        reported loudly and returns without retrying.
+        """
         if not self.ha_url or not self.ha_token:
             print("HA_URL and HA_TOKEN not configured; relying on HA Template Cover or Automation to trigger button.")
             return
 
-        api_url = f"{self.ha_url}/api/services/button/press"
-        headers = {
-            "Authorization": f"Bearer {self.ha_token}",
-            "Content-Type": "application/json",
-        }
-        data = {"entity_id": self.trigger_button}
+        def press() -> None:
+            api_url = f"{self.ha_url}/api/services/button/press"
+            headers = {
+                "Authorization": f"Bearer {self.ha_token}",
+                "Content-Type": "application/json",
+            }
+            data = {"entity_id": self.trigger_button}
 
-        try:
             print(f"Pressing button {self.trigger_button} via Home Assistant API...")
-            resp = requests.post(api_url, headers=headers, json=data, timeout=5)
+            try:
+                resp = requests.post(api_url, headers=headers, json=data, timeout=5)
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as err:
+                # Transient: the endpoint may answer on the next attempt.
+                raise RuntimeError(f"HA button press failed: {err}") from err
+            if resp.status_code >= 500:
+                # Transient: the peer may be restarting or overloaded.
+                raise RuntimeError(f"HA button press got HTTP {resp.status_code}: {resp.text}")
             if resp.status_code == 200:
                 print("Button pressed successfully.")
-            else:
-                print(f"HA API responded with HTTP {resp.status_code}: {resp.text}", file=sys.stderr)
-        except Exception as err:
-            print(f"Failed to call HA button press API: {err}", file=sys.stderr)
+                return
+            # Anything else short of 500 (4xx in particular) is permanent:
+            # retrying cannot fix a bad token or a wrong entity. Report
+            # loudly and do not retry.
+            print(
+                f"HA button press got HTTP {resp.status_code}: {resp.text} "
+                "(permanent failure; not retrying)",
+                file=sys.stderr,
+            )
+
+        retry_call(press, retry_on=lambda e: isinstance(e, RuntimeError))
 
     def connect(self, max_retries: int = 30, retry_delay: float = 2.0):
         print(
@@ -866,11 +901,13 @@ class HomeAssistantMQTTBridge:
         self.running = False
 
         if hasattr(self, "web_server") and self.web_server:
-            try:
+            with contextlib.suppress(Exception):
                 self.web_server.shutdown()
-            except Exception:
-                pass
-        try:
+        # Best-effort: let queued off-thread work finish, but never let a
+        # shutdown hiccup keep the bridge from reporting stopped.
+        with contextlib.suppress(Exception):
+            self._task_runner.shutdown()
+        with contextlib.suppress(Exception):
             self.client.publish(AVAILABILITY_TOPIC, payload="offline", qos=1, retain=True)
             # Clean-shutdown counterpart to the cover's LWT: a Ctrl-C must take
             # the cover offline too, not just the bridge-wide entities.
@@ -879,6 +916,4 @@ class HomeAssistantMQTTBridge:
             )
             self.client.loop_stop()
             self.client.disconnect()
-        except Exception:
-            pass
         print("Home Assistant MQTT bridge stopped.")

@@ -3,7 +3,9 @@ import json
 import sys
 
 import cv2
+import requests
 
+from backend.resilience.retry import retry_call
 from backend.vision.detector import (
     find_aruco_marker,
     load_calibration,
@@ -17,13 +19,20 @@ from .config import CALIBRATE_RESULT_TOPIC
 def calibrate_closed(client, webhook_url: str, wake_event) -> None:
     """Captures frame, detects ArUco marker, updates closed baseline and corridor."""
     try:
-        img_path = take_snapshot(
-            base_url=webhook_url,
-            output_dir="snapshots",
-            # Dedicated filename: ha_live.jpg is the tracking loop's frame and
-            # must not race with a calibration capture.
-            custom_filename="ha_calibrate.jpg",
-            timeout=5,
+        # A snapshot blip is transient: retry it before failing the whole
+        # calibration. Anything else propagates to the handler's except.
+        img_path = retry_call(
+            lambda: take_snapshot(
+                base_url=webhook_url,
+                output_dir="snapshots",
+                # Dedicated filename: ha_live.jpg is the tracking loop's frame
+                # and must not race with a calibration capture.
+                custom_filename="ha_calibrate.jpg",
+                timeout=5,
+            ),
+            retry_on=lambda e: isinstance(
+                e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+            ),
         )
         img = cv2.imread(str(img_path))
         if img is None:
@@ -104,13 +113,20 @@ def calibrate_closed(client, webhook_url: str, wake_event) -> None:
 def calibrate_open(client, webhook_url: str, wake_event) -> None:
     """Captures frame, detects ArUco marker, updates open baseline."""
     try:
-        img_path = take_snapshot(
-            base_url=webhook_url,
-            output_dir="snapshots",
-            # Dedicated filename: ha_live.jpg is the tracking loop's frame and
-            # must not race with a calibration capture.
-            custom_filename="ha_calibrate.jpg",
-            timeout=5,
+        # A snapshot blip is transient: retry it before failing the whole
+        # calibration. Anything else propagates to the handler's except.
+        img_path = retry_call(
+            lambda: take_snapshot(
+                base_url=webhook_url,
+                output_dir="snapshots",
+                # Dedicated filename: ha_live.jpg is the tracking loop's frame
+                # and must not race with a calibration capture.
+                custom_filename="ha_calibrate.jpg",
+                timeout=5,
+            ),
+            retry_on=lambda e: isinstance(
+                e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+            ),
         )
         img = cv2.imread(str(img_path))
         calib = load_calibration()

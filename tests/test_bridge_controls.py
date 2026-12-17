@@ -1,9 +1,14 @@
 # tests/test_bridge_controls.py
+import contextlib
+import io
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 from unittest import TestCase, mock
+
+import requests
 
 from backend.mqtt import bridge as bridge_module
 from backend.mqtt.bridge import HomeAssistantMQTTBridge
@@ -821,3 +826,81 @@ class CommandMailboxHandoffTests(TestCase):
         bridge._track_frame(_detection(valid=True, open_percent=42))
         # The frame drained the command; the slot must not hand it out twice.
         assert bridge._command_mailbox.drain() is None
+
+
+class OffThreadExternalCallTests(TestCase):
+    """Blocking external calls must not run on the MQTT callback thread.
+
+    The callback thread used to run the HA garage-button press and the
+    calibration handlers inline, so one slow Home Assistant endpoint or
+    camera stalled every other command until it finished. Both now leave
+    through the bridge's TaskRunner, and a transient press failure is
+    retried while a permanent one is reported loudly without retrying.
+    """
+
+    def _bridge(self, **kwargs):
+        # ha_url/ha_token default from the environment, so pin them empty
+        # unless a test opts in: a stray HA_URL must not let a test reach
+        # the real HA endpoint.
+        kwargs.setdefault("ha_url", "")
+        kwargs.setdefault("ha_token", "")
+        bridge = HomeAssistantMQTTBridge(enable_web=False, **kwargs)
+        bridge.client = FakeMQTTClient()
+        return bridge
+
+    def test_calibration_handlers_run_off_the_callback_thread(self):
+        """The handler must run on the TaskRunner worker, not the callback thread.
+
+        The real TaskRunner executes the task -- submit is deliberately NOT
+        mocked -- so the assertion is that the handler's thread is the
+        worker's, and that _on_message did not wait for it.
+        """
+        bridge = self._bridge()
+        ran_on = []
+        done = threading.Event()
+
+        def fake_calibrate_closed(client, webhook_url, wake_event):
+            ran_on.append(threading.current_thread().name)
+            done.set()
+
+        with mock.patch.object(
+            bridge_module.cal, "calibrate_closed", fake_calibrate_closed
+        ):
+            bridge._on_message(
+                bridge.client, None, FakeMessage(CALIBRATE_CLOSED_TOPIC, "x")
+            )
+            # _on_message returns without waiting; the worker runs the handler.
+            assert done.wait(timeout=5), "calibrate_closed never ran"
+        assert ran_on and ran_on[0] != threading.current_thread().name, (
+            f"calibrate_closed ran on the MQTT callback thread: {ran_on}"
+        )
+
+    def test_ha_button_press_raises_on_transient_and_retries(self):
+        """A timeout is transient: retry the press and succeed on attempt two."""
+        bridge = self._bridge(ha_url="http://ha.local:8123", ha_token="tok")
+        ok = mock.Mock(status_code=200, text="")
+        with mock.patch.object(
+            bridge_module.requests,
+            "post",
+            side_effect=[requests.exceptions.Timeout("read timed out"), ok],
+        ) as post, mock.patch("time.sleep") as sleep:
+            bridge.trigger_garage_button()
+        assert post.call_count == 2, post.call_args_list
+        sleep.assert_called_once()
+
+    def test_ha_button_press_does_not_retry_a_4xx(self):
+        """A 401 is permanent: report loudly, do not retry, do not raise.
+
+        A bad token fails every attempt identically, so retrying only
+        delays the inevitable (Review Focus #4).
+        """
+        bridge = self._bridge(ha_url="http://ha.local:8123", ha_token="bad-token")
+        unauthorized = mock.Mock(status_code=401, text="Unauthorized")
+        stderr = io.StringIO()
+        with mock.patch.object(
+            bridge_module.requests, "post", return_value=unauthorized
+        ) as post, mock.patch("time.sleep") as sleep, contextlib.redirect_stderr(stderr):
+            bridge.trigger_garage_button()  # must not raise
+        assert post.call_count == 1, post.call_args_list
+        sleep.assert_not_called()
+        assert "401" in stderr.getvalue(), stderr.getvalue()

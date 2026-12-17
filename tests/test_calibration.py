@@ -10,6 +10,8 @@ import json
 import unittest
 from unittest import mock
 
+import requests
+
 from backend.mqtt import calibration
 
 
@@ -156,6 +158,48 @@ class DedicatedSnapshotFilenameTests(unittest.TestCase):
         assert take.call_count == 2, take.call_args_list
         for call in take.call_args_list:
             assert call.kwargs.get("custom_filename") == "ha_calibrate.jpg", call
+
+
+class SnapshotRetryTests(unittest.TestCase):
+    """A transient snapshot failure must be retried, not fail the calibration."""
+
+    def test_calibrate_snapshot_retries_a_transient_failure(self):
+        """First fetch times out: retry once, then complete the calibration.
+
+        The handler used to let any snapshot exception fail the whole
+        calibration on the first blip, even though a timeout says nothing
+        about the marker or the baseline.
+        """
+        client = _RecordingClient()
+        fetches = []
+
+        def flaky_snapshot(**kwargs):
+            fetches.append(kwargs)
+            if len(fetches) == 1:
+                raise requests.exceptions.Timeout("read timed out")
+            return "snap.jpg"
+
+        fake_cv2 = mock.Mock()
+        fake_cv2.imread.return_value = _FakeFrame()
+        marker = {
+            "id": 0,
+            "center_x": 900,
+            "center_y": 450,
+            "width": 200,
+            "height": 200,
+        }
+
+        with mock.patch.object(calibration, "take_snapshot", side_effect=flaky_snapshot) as take, \
+             mock.patch.object(calibration, "cv2", fake_cv2), \
+             mock.patch.object(calibration, "find_aruco_marker", return_value=marker) as find_marker, \
+             mock.patch.object(calibration, "save_calibration"), \
+             mock.patch("time.sleep"):
+            calibration.calibrate_closed(client, "http://hook", mock.Mock())
+
+        assert take.call_count == 2, take.call_args_list
+        assert find_marker.call_count == 1, find_marker.call_args_list
+        result = _result(client)
+        assert result["success"] is True, result
 
 
 if __name__ == "__main__":
