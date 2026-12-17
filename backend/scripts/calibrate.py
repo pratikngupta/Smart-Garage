@@ -167,22 +167,28 @@ def calibrate_open(
     calib = load_calibration()
     y_closed = calib.get("y_closed", 796)
 
+    frame_height = None
     if y_open_manual is not None:
         y_open = y_open_manual
     else:
         img, src_name = capture_frame(image_path, webhook_url)
         marker = locate_marker(img)
-        if marker:
-            y_open = marker["center_y"]
-            print(f"  Tag detected at OPEN position: X={marker['center_x']} px, Y={y_open} px")
-        else:
-            print("  Note: Tag is not visible in OPEN frame (e.g. tilted onto ceiling curve).")
-            # Default to 550 px vertical travel or 220 px from top of frame
-            y_open = max(180, int(y_closed - 550))
-            print(f"  Setting recommended ceiling track limit: y_open = {y_open} px")
+        if not marker:
+            # Never fabricate a baseline: a made-up y_open would write a
+            # bogus corridor limit and misreport the door state.
+            raise RuntimeError(
+                "Tag not visible in OPEN frame; pass y_open_manual or make the tag visible"
+            )
+        y_open = marker["center_y"]
+        frame_height = img.shape[0]
+        print(f"  Tag detected at OPEN position: X={marker['center_x']} px, Y={y_open} px")
 
     travel = max(1, y_closed - y_open)
-    y_min = max(0.05, round(y_open / 1296.0 - 0.05, 3))
+    if frame_height is None:
+        # Manual limit with no captured frame: fall back to the last
+        # calibration's reference height (same default as detector.py).
+        frame_height = calib.get("reference_resolution", [2304, 1296])[1]
+    y_min = max(0.05, round(y_open / float(frame_height) - 0.05, 3))
 
     updates: Dict[str, Any] = {
         "y_open": y_open,
