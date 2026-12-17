@@ -51,7 +51,11 @@ class TaskRunnerTests(unittest.TestCase):
 
         futs = [r.submit(mk(i)) for i in range(3)]
         [f.result(5) for f in futs]
-        # No two "start" entries interleave: each task completes before the next.
-        starts = [i for k, i in order if k == "start"]
-        assert starts == sorted(starts) and len(set(starts)) == len(starts)
+        # One worker runs each task to completion before the next starts; a
+        # multi-worker scheduler would interleave starts with ends instead.
+        assert order == [
+            ("start", 0), ("end", 0),
+            ("start", 1), ("end", 1),
+            ("start", 2), ("end", 2),
+        ]
         r.shutdown()
