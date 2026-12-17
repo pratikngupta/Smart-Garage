@@ -73,10 +73,17 @@ def take_snapshot(
         raise
 
     content_type = response.headers.get("Content-Type", "")
-    if "image" not in content_type and not response.content.startswith(b"\xff\xd8"):
-        print(
-            f"Warning: Expected image content-type, got '{content_type}'. Response might not be an image.",
-            file=sys.stderr,
+    # A non-image body (e.g. an HTML error page returned with HTTP 200) must never
+    # be persisted: the detector would consume a garbage frame. Raise before
+    # opening the output file so nothing is written.
+    is_image = (
+        "image" in content_type
+        or response.content.startswith((b"\xff\xd8", b"\x89PNG"))
+    )
+    if not is_image:
+        raise RuntimeError(
+            f"Snapshot endpoint returned a non-image body "
+            f"(content-type '{content_type}')"
         )
 
     with open(target_file, "wb") as f:
