@@ -12,7 +12,6 @@ Analyzes garage camera snapshots to determine:
 """
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -22,6 +21,8 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
 import cv2
 import numpy as np
+
+from backend.resilience.persistence import read_json_strict, write_json_atomic
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -61,31 +62,51 @@ DEFAULT_CALIBRATION: Dict[str, Any] = {
 
 _CALIBRATION_CACHE: Dict[str, Any] = {}
 _CALIBRATION_MTIME: float = 0.0
+# mtime of the corrupt file last warned about. bridge._refresh_calibration()
+# calls load_calibration() every frame, so a persistently corrupt file must
+# not spam stderr: warn at most once per distinct mtime. 0.0 means "never";
+# None is only stored when stat() itself fails and no mtime is known.
+_CALIBRATION_WARNED_MTIME: float | None = 0.0
 
 
 def load_calibration(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-    """Loads calibration settings from calibration.json with automatic mtime caching."""
-    global _CALIBRATION_CACHE, _CALIBRATION_MTIME
+    """Loads calibration settings from calibration.json with automatic mtime caching.
+
+    A corrupt or unreadable file never silently replaces a working ruler: the
+    last successfully parsed cache is returned (defaults on a cold cache) and
+    the failure is reported to stderr at most once per distinct file mtime.
+    """
+    global _CALIBRATION_CACHE, _CALIBRATION_MTIME, _CALIBRATION_WARNED_MTIME
     calib_file = Path(path or os.environ.get("CALIBRATION_FILE") or DEFAULT_CALIBRATION_PATH).resolve()
 
     if not calib_file.exists():
         return dict(DEFAULT_CALIBRATION)
 
+    mtime: float | None = None
     try:
         mtime = calib_file.stat().st_mtime
         if _CALIBRATION_CACHE and mtime == _CALIBRATION_MTIME:
             return _CALIBRATION_CACHE
 
-        with open(calib_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            merged = dict(DEFAULT_CALIBRATION)
-            merged.update(data)
-            _CALIBRATION_CACHE = merged
-            _CALIBRATION_MTIME = mtime
-            return _CALIBRATION_CACHE
+        data = read_json_strict(calib_file)
+        # read_json_strict returns whatever json.load parses: a valid JSON
+        # list would pass through merged.update() unnoticed and silently
+        # downgrade to defaults, so treat any non-object result as corrupt.
+        if not isinstance(data, dict):
+            raise TypeError(f"calibration file must contain a JSON object, got {type(data).__name__}")
+        merged = dict(DEFAULT_CALIBRATION)
+        merged.update(data)
+        _CALIBRATION_CACHE = merged
+        _CALIBRATION_MTIME = mtime
+        return _CALIBRATION_CACHE
     except Exception as e:
-        print(f"[Detector] Warning: failed to read calibration file {calib_file}: {e}", file=sys.stderr)
-        return dict(DEFAULT_CALIBRATION)
+        # Corrupt/unreadable: fall back to the last successfully parsed cache
+        # (defaults at cold start) and warn loudly — but only once per
+        # distinct mtime, since the tracking loop calls this every frame.
+        if mtime != _CALIBRATION_WARNED_MTIME:
+            _CALIBRATION_WARNED_MTIME = mtime
+            print(f"[Detector] Warning: failed to read calibration file {calib_file}: {e}", file=sys.stderr)
+        return _CALIBRATION_CACHE if _CALIBRATION_CACHE else dict(DEFAULT_CALIBRATION)
 
 
 def save_calibration(new_data: Dict[str, Any], path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
@@ -98,8 +119,9 @@ def save_calibration(new_data: Dict[str, Any], path: Optional[Union[str, Path]] 
     current["updated_at"] = datetime.now().isoformat()
 
     calib_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(calib_file, "w", encoding="utf-8") as f:
-        json.dump(current, f, indent=2)
+    # Atomic write: stage in a temp file and rename into place, so a
+    # concurrent reader never sees a half-written calibration.json.
+    write_json_atomic(calib_file, current)
 
     _CALIBRATION_CACHE = current
     _CALIBRATION_MTIME = calib_file.stat().st_mtime

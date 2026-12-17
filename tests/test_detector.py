@@ -1,6 +1,11 @@
 # tests/test_detector.py
+import contextlib
+import io
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -488,6 +493,133 @@ class DeadTemplatePathTests(unittest.TestCase):
         }
         missing = expected_keys - set(result)
         assert not missing, f"missing keys: {missing}"
+
+
+class CalibrationPersistenceTests(unittest.TestCase):
+    """Calibration reads degrade loudly; writes never tear.
+
+    A corrupt calibration.json must not silently replace a working ruler:
+    load_calibration falls back to the last successfully parsed cache (or
+    defaults at cold start) with a loud stderr warning, at most once per
+    distinct file mtime, because bridge._refresh_calibration() calls it
+    every frame. Writes go through write_json_atomic so a concurrent
+    reader never observes a half-written file.
+    """
+
+    def _use_temp_calibration(self) -> Path:
+        """Point CALIBRATION_FILE at a fresh temp path and reset detector state.
+
+        Mirrors tests/test_bridge_controls.py:_bridge_with_temp_calibration:
+        the detector's module cache is global, so it is cleared before the
+        test runs and again on cleanup so no other suite inherits our state.
+        """
+        from backend.vision import detector
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        calib_file = Path(tmp.name) / "calibration.json"
+        env_patch = mock.patch.dict(os.environ, {"CALIBRATION_FILE": str(calib_file)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        def reset_detector_state():
+            detector._CALIBRATION_CACHE.clear()
+            detector._CALIBRATION_MTIME = 0.0
+            detector._CALIBRATION_WARNED_MTIME = 0.0
+
+        reset_detector_state()
+        self.addCleanup(reset_detector_state)
+        return calib_file
+
+    @staticmethod
+    def _bump_mtime(calib_file: Path) -> None:
+        """Move the mtime forward so the cache cannot short-circuit the read.
+
+        Without this, a rewrite within the same mtime tick would be treated
+        as "cache still fresh" and the corrupt-read path would never run.
+        """
+        st = calib_file.stat().st_mtime
+        os.utime(calib_file, (st + 10, st + 10))
+
+    def test_missing_calibration_returns_defaults(self):
+        from backend.vision import detector
+
+        self._use_temp_calibration()  # no file written
+        calib = detector.load_calibration()
+        assert calib["y_closed"] == detector.DEFAULT_CALIBRATION["y_closed"]
+
+    def test_corrupt_calibration_keeps_last_known_good(self):
+        from backend.vision import detector
+
+        calib_file = self._use_temp_calibration()
+        detector.save_calibration({"y_closed": 500})
+        assert detector.load_calibration()["y_closed"] == 500
+
+        calib_file.write_text("{bad")
+        self._bump_mtime(calib_file)
+        with contextlib.redirect_stderr(io.StringIO()):
+            calib = detector.load_calibration()
+        # A corrupt file must not silently replace a working ruler: the last
+        # successfully parsed value wins over the default.
+        assert calib["y_closed"] == 500
+        assert calib["y_closed"] != detector.DEFAULT_CALIBRATION["y_closed"]
+
+    def test_json_list_calibration_is_treated_as_corrupt(self):
+        """read_json_strict returns whatever json.load parses, so a valid
+        JSON list passes through despite the -> dict annotation. A
+        non-mapping result must take the corrupt path: merged.update([])
+        would otherwise succeed and silently downgrade to defaults."""
+        from backend.vision import detector
+
+        calib_file = self._use_temp_calibration()
+        detector.save_calibration({"y_closed": 500})
+        assert detector.load_calibration()["y_closed"] == 500
+
+        calib_file.write_text("[]")
+        self._bump_mtime(calib_file)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            calib = detector.load_calibration()
+        assert calib["y_closed"] == 500, "a JSON list must take the corrupt path"
+        assert stderr.getvalue().strip(), "corrupt file must warn loudly"
+
+    def test_corrupt_calibration_at_startup_falls_back_loudly(self):
+        """Review Focus #3: a corrupt file with a cold cache (process start)
+        must fall back to defaults with a loud error, not crash or silently
+        use a wrong ruler."""
+        from backend.vision import detector
+
+        calib_file = self._use_temp_calibration()
+        calib_file.write_text("{bad")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            calib = detector.load_calibration()
+        assert calib["y_closed"] == detector.DEFAULT_CALIBRATION["y_closed"]
+        assert stderr.getvalue().strip(), "startup fallback must be loud"
+
+    def test_corrupt_calibration_warns_once_per_mtime(self):
+        from backend.vision import detector
+
+        calib_file = self._use_temp_calibration()
+        calib_file.write_text("{bad")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            detector.load_calibration()
+            detector.load_calibration()  # _refresh_calibration() runs every frame
+        lines = [line for line in stderr.getvalue().splitlines() if line.strip()]
+        # A persistently corrupt file must not spam stderr: at most one
+        # warning per distinct mtime.
+        assert len(lines) == 1, f"expected exactly one warning line, got {lines}"
+
+    def test_save_calibration_writes_atomically(self):
+        from backend.vision import detector
+
+        calib_file = self._use_temp_calibration()
+        detector.save_calibration({"y_closed": 500})
+        # The published file parses as JSON...
+        assert json.loads(calib_file.read_text())["y_closed"] == 500
+        # ...and no temp-file debris is left next to it.
+        assert not list(calib_file.parent.glob("*.tmp")), "temp file left behind"
 
 
 if __name__ == "__main__":
