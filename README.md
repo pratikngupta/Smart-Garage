@@ -218,3 +218,18 @@ python -m backend                                # MQTT bridge + dashboard
 python -m backend.web.web_dashboard --port 8080 # Dashboard only (with updater)
 docker compose up -d                             # Vision tracker in Docker
 ```
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Door position stuck at 0% or 100% | Calibration bounds wrong | Re-run `calibrate --wizard` with the door fully closed and fully open |
+| `unavailable` state in Home Assistant | Camera snapshot endpoint unreachable | Check `SCRYPTED_WEBHOOK_URL` returns a JPEG; verify the camera is online |
+| Position jumps wildly | Marker out of frame or lighting change | Re-check marker placement; add consistent lighting |
+| Motion detection not triggering | Scrypted device IDs wrong | Set `SCRYPTED_MOTION_DEVICE_IDS` to the correct camera IDs from the Scrypted console |
+| Dashboard not loading | `WEB_DASHBOARD_ENABLED` not set | Set it to `true` in `.env` and recreate the container |
+| MQTT entities missing in HA | Discovery prefix mismatch or broker auth | Check `MQTT_DISCOVERY_PREFIX`, `MQTT_USER`, `MQTT_PASSWORD` |
+
+## License
+
+This project is provided for personal homelab use. See the repository for license details.
