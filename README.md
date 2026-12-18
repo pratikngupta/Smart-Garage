@@ -12,6 +12,80 @@ with a 0-100% position slider.
 
 That's it.
 
+
+## How It Works (Technical)
+
+The door position is derived from a printed ArUco fiducial marker, not a
+mechanical sensor. The marker is stuck on a garage door panel and a camera
+watches it; the system reads the marker's vertical position in each frame and
+maps it to a 0-100% door position.
+
+![Printable ArUco marker for the garage door](templates/aruco_marker_printable.png)
+
+### Detection pipeline
+
+```
+camera snapshot (Scrypted webhook / HTTP)
+        |
+        v
+   cv2.aruco detect marker #0  (DICT_4X4_50)
+        |
+        +-- marker found ----> center_y in frame
+        |                         |
+        |                         v
+        |                  map y between y_closed and y_open
+        |                         |
+        |                         v
+        |                  position % (0 = closed, 100 = open)
+        |
+        +-- marker missed ----> miss ladder / hold last known
+        |
+        v
+   MQTT cover entity (position, state)
+```
+
+### Calibration
+
+Calibration records what "closed" and "open" look like in the camera frame:
+
+```bash
+./.venv/bin/python -m backend.scripts.calibrate --wizard   # interactive
+./.venv/bin/python -m backend.scripts.calibrate --set-closed
+./.venv/bin/python -m backend.scripts.calibrate --set-open
+./.venv/bin/python -m backend.scripts.calibrate --status
+```
+
+The bounds (`y_closed`, `y_open`) live in `calibration.json` and are
+hot-reloaded everywhere, so no restart is needed. A marker read below
+`y_closed`, outside the door frame, or at an implausible position is treated
+as a miss rather than a fabricated reading.
+
+### Motion-driven polling
+
+When Scrypted reports motion near the garage door (via the MQTT motion topics
+for the configured device IDs), the tracker switches to fast polling
+(`POLL_INTERVAL_MOVING`, default 0.8s) instead of idle polling
+(`POLL_INTERVAL_IDLE`, default 3.0s), then returns to idle after
+`TRIGGER_FAST_POLL_DURATION` (default 30s). This keeps position updates
+responsive while the door is moving without burning CPU while it is stationary.
+
+### Robustness
+
+- A missed marker never fabricates a position; the miss ladder holds the last
+  known state instead of guessing.
+- Camera failures feed the state-machine miss ladder, so a broken camera does
+  not silently report a wrong position.
+- The MQTT bridge uses a race-free command mailbox and off-thread HA presses
+  with bounded retry, so a slow or failing Home Assistant call cannot block
+  the detection loop.
+
+### Home Assistant integration
+
+MQTT auto-discovery creates the entities automatically: a `cover.garage_door`
+with a 0-100% position slider, confidence and inference-time sensors, motion
+binary sensors, a live annotated camera, scan/calibrate buttons, and a disable
+switch for maintenance or direct sunlight.
+
 ## Quick Start
 
 ### Prerequisites
