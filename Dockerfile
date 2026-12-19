@@ -11,7 +11,8 @@ RUN npm run build
 # Stage 2: Python Runtime for Computer Vision, MQTT Bridge, and FastAPI Server
 FROM python:3.11-slim
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 \
+    CALIBRATION_FILE=/app/calibration.json
 
 # Install system runtime dependencies for OpenCV
 RUN apt-get update && apt-get install -y --no-install-recommends \

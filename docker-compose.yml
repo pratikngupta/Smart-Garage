@@ -11,6 +11,7 @@ services:
         required: false
     environment:
       - PYTHONUNBUFFERED=1
+      - CALIBRATION_FILE=/app/calibration.json
       - WEB_PORT=${WEB_PORT:-8080}
       # Web dashboard is opt-in; Home Assistant/MQTT is the control surface
       - WEB_DASHBOARD_ENABLED=${WEB_DASHBOARD_ENABLED:-false}
@@ -31,6 +32,7 @@ services:
       - HA_TRIGGER_BUTTON=${HA_TRIGGER_BUTTON:-button.garage_smart_garage_garage_door_trigger}
     volumes:
       - ./snapshots:/app/snapshots
+      - ./calibration.json:/app/calibration.json
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.garage.rule=Host(`garage.webninja.me`)"

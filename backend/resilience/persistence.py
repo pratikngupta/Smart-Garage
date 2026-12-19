@@ -14,6 +14,7 @@ decides between defaults and last-known-good instead of this module
 silently substituting data.
 """
 
+import errno
 import json
 import os
 import tempfile
@@ -25,6 +26,8 @@ def write_json_atomic(path: str | Path, data: dict) -> None:
 
     indent=2 and utf-8 match the existing calibration.json format so the
     file stays human-editable after callers migrate onto this helper.
+    Falls back to in-place write + fsync on EBUSY (single-file Docker bind
+    mounts cannot be replaced via POSIX rename).
     """
     path = Path(path)
     tmp_name = None
@@ -36,12 +39,23 @@ def write_json_atomic(path: str | Path, data: dict) -> None:
             json.dump(data, tmp, indent=2)
             tmp.flush()
             os.fsync(tmp.fileno())
-        # Data is durably on disk; the rename publishes it atomically.
-        os.replace(tmp_name, path)
+        try:
+            # Data is durably on disk; the rename publishes it atomically.
+            os.replace(tmp_name, path)
+        except OSError as err:
+            if err.errno != errno.EBUSY:
+                raise
+            # Single-file bind mount (e.g. Docker ./calibration.json:/app/calibration.json):
+            # rename() returns EBUSY, so overwrite in place and remove the temp file.
+            with open(path, "w", encoding="utf-8") as dst:
+                json.dump(data, dst, indent=2)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.unlink(tmp_name)
     except BaseException:
         # Nothing was renamed into place: drop the temp file so no debris
         # is left next to the target.
-        if tmp_name is not None:
+        if tmp_name is not None and os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
 

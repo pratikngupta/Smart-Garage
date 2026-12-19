@@ -1,23 +1,18 @@
-#!/usr/bin/env python3
-"""
-Garage Door Status & Height Tracker
+"""Garage Door ArUco Marker Detector & Height Calculator.
 
-ArUco marker #0 (DICT_4X4_50) is the sole geometric detector: door state is
-derived entirely from the marker's vertical centre position.
-
-Analyzes garage camera snapshots to determine:
-1. Whether the door is CLOSED, OPEN, or PARTIALLY OPEN.
-2. The exact percentage (0% to 100%) the garage door is open as it moves up.
-3. Continuous tracking mode to monitor movement in real-time.
+Detects ArUco marker #0 (DICT_4X4_50) in a camera frame, validates its position
+and size against calibration.json, converts its vertical centre to an open
+percentage (0–100%), and optionally renders an annotated HUD image.
 """
 
-import argparse
+from __future__ import annotations
+
 import os
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -25,10 +20,8 @@ import numpy as np
 from backend.resilience.persistence import read_json_strict, write_json_atomic
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
 DEFAULT_CALIBRATION_PATH = PROJECT_ROOT / "calibration.json"
 
-# Default calibration configuration for garage door vertical travel (based on 2304x1296 camera feed)
 DEFAULT_CALIBRATION: Dict[str, Any] = {
     "version": 1,
     "description": "Smart Garage Door Camera Vision Calibration",
@@ -44,38 +37,29 @@ DEFAULT_CALIBRATION: Dict[str, Any] = {
     "door_frame_right": 1450,
     "door_frame_header": 220,
     "door_frame_floor": 860,
-    "closed_deadband_percent": 3,
-    "open_deadband_percent": 95,
+    "closed_deadband_percent": 3.0,
+    "open_deadband_percent": 95.0,
     "confirm_closed_frames": 3,
     "confirm_open_frames": 2,
     "miss_hold_frames": 4,
-    "travel_timeout_sec": 45,
-    "stall_frames": 5,
-    "stall_delta_percent": 1,
-    "position_window": 5,
+    "motion_deadband_percent": 2.0,
+    "settle_frames": 3,
+    "open_grace_sec": 10.0,
+    "close_grace_sec": 15.0,
+    "position_window": 3,
     "y_plausibility_margin_ratio": 0.15,
     "marker_size_tolerance": 0.35,
     "health_window": 20,
     "min_detection_rate": 0.6,
-    "motion_deadband_percent": 1,
 }
 
 _CALIBRATION_CACHE: Dict[str, Any] = {}
 _CALIBRATION_MTIME: float = 0.0
-# mtime of the corrupt file last warned about. bridge._refresh_calibration()
-# calls load_calibration() every frame, so a persistently corrupt file must
-# not spam stderr: warn at most once per distinct mtime. 0.0 means "never";
-# None is only stored when stat() itself fails and no mtime is known.
 _CALIBRATION_WARNED_MTIME: float | None = 0.0
 
 
 def load_calibration(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-    """Loads calibration settings from calibration.json with automatic mtime caching.
-
-    A corrupt or unreadable file never silently replaces a working ruler: the
-    last successfully parsed cache is returned (defaults on a cold cache) and
-    the failure is reported to stderr at most once per distinct file mtime.
-    """
+    """Load calibration.json with mtime caching and last-known-good fallback."""
     global _CALIBRATION_CACHE, _CALIBRATION_MTIME, _CALIBRATION_WARNED_MTIME
     calib_file = Path(path or os.environ.get("CALIBRATION_FILE") or DEFAULT_CALIBRATION_PATH).resolve()
 
@@ -89,9 +73,6 @@ def load_calibration(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
             return _CALIBRATION_CACHE
 
         data = read_json_strict(calib_file)
-        # read_json_strict returns whatever json.load parses: a valid JSON
-        # list would pass through merged.update() unnoticed and silently
-        # downgrade to defaults, so treat any non-object result as corrupt.
         if not isinstance(data, dict):
             raise TypeError(f"calibration file must contain a JSON object, got {type(data).__name__}")
         merged = dict(DEFAULT_CALIBRATION)
@@ -100,9 +81,6 @@ def load_calibration(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
         _CALIBRATION_MTIME = mtime
         return _CALIBRATION_CACHE
     except Exception as e:
-        # Corrupt/unreadable: fall back to the last successfully parsed cache
-        # (defaults at cold start) and warn loudly — but only once per
-        # distinct mtime, since the tracking loop calls this every frame.
         if mtime != _CALIBRATION_WARNED_MTIME:
             _CALIBRATION_WARNED_MTIME = mtime
             print(f"[Detector] Warning: failed to read calibration file {calib_file}: {e}", file=sys.stderr)
@@ -110,7 +88,7 @@ def load_calibration(path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
 
 
 def save_calibration(new_data: Dict[str, Any], path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-    """Saves updated calibration settings to calibration.json."""
+    """Atomically save updated calibration settings to calibration.json."""
     global _CALIBRATION_CACHE, _CALIBRATION_MTIME
     calib_file = Path(path or os.environ.get("CALIBRATION_FILE") or DEFAULT_CALIBRATION_PATH).resolve()
 
@@ -119,8 +97,6 @@ def save_calibration(new_data: Dict[str, Any], path: Optional[Union[str, Path]] 
     current["updated_at"] = datetime.now().isoformat()
 
     calib_file.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic write: stage in a temp file and rename into place, so a
-    # concurrent reader never sees a half-written calibration.json.
     write_json_atomic(calib_file, current)
 
     _CALIBRATION_CACHE = current
@@ -128,176 +104,113 @@ def save_calibration(new_data: Dict[str, Any], path: Optional[Union[str, Path]] 
     return _CALIBRATION_CACHE
 
 
-# Legacy aliases for backward compatibility
-Y_TAG_CLOSED = DEFAULT_CALIBRATION["y_closed"]
-Y_TAG_OPEN = DEFAULT_CALIBRATION["y_open"]
-VERTICAL_TRAVEL_PX = Y_TAG_CLOSED - Y_TAG_OPEN
-CORRIDOR_X_MIN_RATIO = DEFAULT_CALIBRATION["corridor_x_min_ratio"]
-CORRIDOR_X_MAX_RATIO = DEFAULT_CALIBRATION["corridor_x_max_ratio"]
-CORRIDOR_Y_MIN_RATIO = DEFAULT_CALIBRATION["corridor_y_min_ratio"]
-CORRIDOR_Y_MAX_RATIO = DEFAULT_CALIBRATION["corridor_y_max_ratio"]
-DOOR_FRAME_LEFT = DEFAULT_CALIBRATION["door_frame_left"]
-DOOR_FRAME_RIGHT = DEFAULT_CALIBRATION["door_frame_right"]
-DOOR_FRAME_HEADER = DEFAULT_CALIBRATION["door_frame_header"]
-DOOR_FRAME_FLOOR = DEFAULT_CALIBRATION["door_frame_floor"]
+# ---------------------------------------------------------------------------
+# ArUco detectors & lighting-adaptive preprocessing
+# ---------------------------------------------------------------------------
 
-# ArUco Fiducial Marker Configuration (DICT_4X4_50, Marker ID 0)
-ARUCO_DICT_ID = cv2.aruco.DICT_4X4_50 if hasattr(cv2, "aruco") else None
 ARUCO_TARGET_ID = 0
-_ARUCO_DICT = cv2.aruco.getPredefinedDictionary(ARUCO_DICT_ID) if (hasattr(cv2, "aruco") and ARUCO_DICT_ID is not None) else None
+_ARUCO_DICT = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50) if hasattr(cv2, "aruco") else None
 
-# Standard-light ArUco detector
-_ARUCO_PARAMS = cv2.aruco.DetectorParameters() if hasattr(cv2, "aruco") else None
-if hasattr(cv2, "aruco") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX") and _ARUCO_PARAMS is not None:
+_ARUCO_PARAMS = cv2.aruco.DetectorParameters() if _ARUCO_DICT is not None else None
+if _ARUCO_PARAMS is not None and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
     _ARUCO_PARAMS.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-_ARUCO_DETECTOR = cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS) if (hasattr(cv2, "aruco") and hasattr(cv2.aruco, "ArucoDetector") and _ARUCO_DICT is not None) else None
+_ARUCO_DETECTOR = (
+    cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS)
+    if (_ARUCO_DICT is not None and hasattr(cv2.aruco, "ArucoDetector"))
+    else None
+)
 
-# Low-light / IR ArUco detector — relaxed thresholds so dark, grainy frames
-# don't cause the marker to go undetected.
-_ARUCO_PARAMS_LOWLIGHT = cv2.aruco.DetectorParameters() if hasattr(cv2, "aruco") else None
-if hasattr(cv2, "aruco") and _ARUCO_PARAMS_LOWLIGHT is not None:
+_ARUCO_PARAMS_LOWLIGHT = cv2.aruco.DetectorParameters() if _ARUCO_DICT is not None else None
+if _ARUCO_PARAMS_LOWLIGHT is not None:
     _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshWinSizeMin = 3
-    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshWinSizeMax = 73   # larger sweep for dark texture
+    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshWinSizeMax = 73
     _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshWinSizeStep = 10
-    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshConstant = 5      # lower constant → catches dim edges
-    _ARUCO_PARAMS_LOWLIGHT.minMarkerPerimeterRate = 0.01   # detect physically smaller/farther marker
-    _ARUCO_PARAMS_LOWLIGHT.errorCorrectionRate = 0.9       # more lenient bit error correction
+    _ARUCO_PARAMS_LOWLIGHT.adaptiveThreshConstant = 5
+    _ARUCO_PARAMS_LOWLIGHT.minMarkerPerimeterRate = 0.01
+    _ARUCO_PARAMS_LOWLIGHT.errorCorrectionRate = 0.9
     if hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
         _ARUCO_PARAMS_LOWLIGHT.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-_ARUCO_DETECTOR_LOWLIGHT = cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS_LOWLIGHT) if (hasattr(cv2, "aruco") and hasattr(cv2.aruco, "ArucoDetector") and _ARUCO_DICT is not None and _ARUCO_PARAMS_LOWLIGHT is not None) else None
+_ARUCO_DETECTOR_LOWLIGHT = (
+    cv2.aruco.ArucoDetector(_ARUCO_DICT, _ARUCO_PARAMS_LOWLIGHT)
+    if (_ARUCO_DICT is not None and hasattr(cv2.aruco, "ArucoDetector"))
+    else None
+)
 
-# Shared CLAHE contrast normalizers — standard and aggressive (low-light / IR mode)
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 _CLAHE_LOWLIGHT = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(4, 4))
-
-# Low-light / IR detection threshold (mean pixel brightness 0-255)
 LOWLIGHT_BRIGHTNESS_THRESHOLD = 80
-
-# Pre-computed gamma LUT for IR brightening (gamma=0.55).
-# Built once at import time — avoids a 256-iteration Python loop every frame.
-_GAMMA = 0.55
 _GAMMA_LUT: np.ndarray = np.array(
-    [min(255, int((i / 255.0) ** _GAMMA * 255)) for i in range(256)], dtype=np.uint8
+    [min(255, int((i / 255.0) ** 0.55 * 255)) for i in range(256)], dtype=np.uint8
 )
 
 
-def is_lowlight_frame(gray: np.ndarray) -> bool:
-    """Returns True when the frame is dark (IR / night-vision mode)."""
-    return float(np.mean(gray)) < LOWLIGHT_BRIGHTNESS_THRESHOLD
+def _to_gray(img: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
 
 def preprocess_for_detection(img_color: np.ndarray) -> Tuple[np.ndarray, bool]:
-    """
-    Applies lighting-adaptive preprocessing before ArUco detection.
-
-    For standard frames  : single CLAHE pass (original behaviour).
-    For low-light/IR frames: gamma lift → aggressive CLAHE.
-    Denoising is intentionally NOT applied to the full frame here (too slow ~500ms);
-    the caller applies a fast GaussianBlur only to the small corridor ROI.
-
-    Returns:
-        enhanced_gray : uint8 grayscale ready for detection and annotation
-        lowlight      : True when the low-light path was taken
-    """
-    gray = cv2.cvtColor(img_color, cv2.COLOR_BGR2GRAY) if len(img_color.shape) == 3 else img_color.copy()
-
-    if not is_lowlight_frame(gray):
-        # Standard path — single CLAHE pass
+    """Apply CLAHE (normal) or gamma lift + aggressive CLAHE (low-light/IR)."""
+    gray = _to_gray(img_color)
+    if float(np.mean(gray)) >= LOWLIGHT_BRIGHTNESS_THRESHOLD:
         return _CLAHE.apply(gray), False
-
-    # ── Low-light / IR path ──────────────────────────────────────────────────
-    # 1. Gamma correction: lifts shadows non-linearly without blowing highlights
-    #    Uses pre-computed LUT (one-time cost at import) — ~0.5ms on full frame.
-    gamma_gray = _GAMMA_LUT[gray]
-
-    # 2. Aggressive CLAHE with smaller tile size to sharpen local IR texture
-    clahe_gray = _CLAHE_LOWLIGHT.apply(gamma_gray)
-
-    return clahe_gray, True
+    return _CLAHE_LOWLIGHT.apply(_GAMMA_LUT[gray]), True
 
 
-def find_aruco_marker(img: np.ndarray, target_id: int = ARUCO_TARGET_ID) -> Optional[Dict[str, Any]]:
-    """Detects an ArUco fiducial marker in a raw image frame.
-
-    Returns dict with id, center_x, center_y, width, height, corners or None.
-    """
-    if _ARUCO_DETECTOR is None:
-        return None
-
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
-    corners, ids, _ = _ARUCO_DETECTOR.detectMarkers(gray)
-
-    if ids is not None and len(ids) > 0:
-        for idx, mid in enumerate(ids.flatten()):
-            if mid == target_id or target_id < 0:
-                c = corners[idx][0]
-                return {
-                    "id": int(mid),
-                    "center_x": int(round(float(np.mean(c[:, 0])))),
-                    "center_y": int(round(float(np.mean(c[:, 1])))),
-                    "width": int(round(float(np.max(c[:, 0]) - np.min(c[:, 0])))),
-                    "height": int(round(float(np.max(c[:, 1]) - np.min(c[:, 1])))),
-                    "corners": c,
-                }
-    return None
-
-
-def detect_aruco_marker(
-    img_color: np.ndarray,
+def _detect_marker(
+    img: np.ndarray,
     target_id: int = ARUCO_TARGET_ID,
     c_bounds: Optional[Tuple[int, int, int, int]] = None,
     lowlight: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """
-    Detects an ArUco fiducial marker in the camera frame or corridor ROI.
-    Uses the standard detector normally; switches to the IR-tuned detector
-    when lowlight=True for better detection in dark / night-vision frames.
-    Returns: dict with box, center_y, corners, confidence, and id.
-    """
-    if not hasattr(cv2, "aruco") or _ARUCO_DICT is None:
+    """Detect ArUco marker in an image or ROI, returning geometry in full-frame coords."""
+    if _ARUCO_DICT is None:
         return None
 
     if c_bounds is not None:
-        c_xmin, c_xmax, c_ymin, c_ymax = c_bounds
-        roi = img_color[c_ymin:c_ymax, c_xmin:c_xmax]
-        x_off, y_off = c_xmin, c_ymin
+        x0, x1, y0, y1 = c_bounds
+        roi = img[y0:y1, x0:x1]
+        x_off, y_off = x0, y0
     else:
-        roi = img_color
+        roi = img
         x_off, y_off = 0, 0
 
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
-
-    # In low-light mode apply a fast denoise blur to the ROI only (<<1ms)
+    gray = _to_gray(roi)
     if lowlight:
         gray = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # Pick the appropriate detector
-    detector = (_ARUCO_DETECTOR_LOWLIGHT if (lowlight and _ARUCO_DETECTOR_LOWLIGHT is not None) else _ARUCO_DETECTOR)
-
+    detector = _ARUCO_DETECTOR_LOWLIGHT if (lowlight and _ARUCO_DETECTOR_LOWLIGHT is not None) else _ARUCO_DETECTOR
     if detector is not None:
         corners, ids, _ = detector.detectMarkers(gray)
     else:
         params = _ARUCO_PARAMS_LOWLIGHT if lowlight else _ARUCO_PARAMS
         corners, ids, _ = cv2.aruco.detectMarkers(gray, _ARUCO_DICT, parameters=params)
 
-    if ids is not None and len(ids) > 0:
-        for idx, mid in enumerate(ids.flatten()):
-            if mid == target_id or target_id < 0:
-                c = corners[idx][0]
-                pts = c + np.array([x_off, y_off], dtype=np.float32)
-                gx_min = int(np.min(pts[:, 0]))
-                gy_min = int(np.min(pts[:, 1]))
-                gx_max = int(np.max(pts[:, 0]))
-                gy_max = int(np.max(pts[:, 1]))
-                center_y = int(np.mean(pts[:, 1]))
-                return {
-                    "id": int(mid),
-                    "box": (gx_min, gy_min, max(1, gx_max - gx_min), max(1, gy_max - gy_min)),
-                    "center_y": center_y,
-                    "corners": pts,
-                    "confidence": 1.0,
-                }
+    if ids is None:
+        return None
+
+    for idx, mid in enumerate(ids.flatten()):
+        if mid == target_id or target_id < 0:
+            pts = corners[idx][0] + np.array([x_off, y_off], dtype=np.float32)
+            x_min, x_max = float(np.min(pts[:, 0])), float(np.max(pts[:, 0]))
+            y_min, y_max = float(np.min(pts[:, 1])), float(np.max(pts[:, 1]))
+            width = max(1, int(round(x_max - x_min)))
+            height = max(1, int(round(y_max - y_min)))
+            return {
+                "id": int(mid),
+                "center_x": int(round(float(np.mean(pts[:, 0])))),
+                "center_y": int(round(float(np.mean(pts[:, 1])))),
+                "width": width,
+                "height": height,
+                "box": (int(x_min), int(y_min), width, height),
+                "corners": pts,
+                "confidence": 1.0,
+            }
     return None
+
+
+def find_aruco_marker(img: np.ndarray, target_id: int = ARUCO_TARGET_ID) -> Optional[Dict[str, Any]]:
+    """Detect an ArUco fiducial marker in a raw image frame."""
+    return _detect_marker(img, target_id=target_id)
 
 
 def check_plausibility(
@@ -306,119 +219,160 @@ def check_plausibility(
     scale_x: float,
     scale_y: float,
 ) -> Tuple[bool, Optional[str]]:
-    """Pure plausibility gate for a single detection — no image I/O.
-
-    A detection is plausible only when all of these hold:
-      - its centre-y datum lies within the calibrated travel band plus
-        ``y_plausibility_margin_ratio * travel`` margin (scaled by ``scale_y``);
-      - its box lies inside the door frame x-range (scaled by ``scale_x``);
-      - when calibration records ``marker_width_px``, its apparent width is
-        within ``marker_size_tolerance`` of the calibrated width. The key is
-        absent until calibration captures it, in which case the size check is
-        skipped rather than guessed at.
-
-    Returns ``(True, None)`` or ``(False, reason)`` with reason one of
-    ``"degenerate_calibration"``, ``"out_of_travel"``, ``"outside_door_frame"``,
-    ``"implausible_size"``.
-    """
-
-    def _key(name: str) -> Any:
+    """Validate that a detected marker lies within the calibrated door bounds and size."""
+    def _get(name: str) -> Any:
         return calib.get(name, DEFAULT_CALIBRATION[name])
 
-    y_closed = float(_key("y_closed"))
-    y_open = float(_key("y_open"))
+    y_closed = float(_get("y_closed"))
+    y_open = float(_get("y_open"))
     if y_closed <= y_open:
-        # Degenerate *or inverted* calibration: travel and margin would go
-        # negative and the band would be empty, so every detection would be
-        # rejected as out_of_travel — a config error misreported as a camera
-        # problem.
         return False, "degenerate_calibration"
 
     travel = (y_closed - y_open) * scale_y
-    margin = float(_key("y_plausibility_margin_ratio")) * travel
+    margin = float(_get("y_plausibility_margin_ratio")) * travel
     datum_y = detection["datum_y"]
     if datum_y < y_open * scale_y - margin or datum_y > y_closed * scale_y + margin:
         return False, "out_of_travel"
 
     box_x, _, box_w, _ = detection["box"]
-    frame_left = float(_key("door_frame_left")) * scale_x
-    frame_right = float(_key("door_frame_right")) * scale_x
-    if box_x < frame_left or box_x + box_w > frame_right:
+    if box_x < float(_get("door_frame_left")) * scale_x or box_x + box_w > float(_get("door_frame_right")) * scale_x:
         return False, "outside_door_frame"
 
     marker_width_px = calib.get("marker_width_px")
     if marker_width_px is not None:
         expected_w = float(marker_width_px) * scale_x
-        tolerance = float(_key("marker_size_tolerance"))
-        if abs(box_w - expected_w) > tolerance * expected_w:
+        if abs(box_w - expected_w) > float(_get("marker_size_tolerance")) * expected_w:
             return False, "implausible_size"
 
     return True, None
 
+
+# ---------------------------------------------------------------------------
+# Image loading & HUD annotation
+# ---------------------------------------------------------------------------
+
+def _load_image(image_input: Union[str, Path, bytes, np.ndarray]) -> np.ndarray:
+    if isinstance(image_input, (str, Path)):
+        img = cv2.imread(str(image_input))
+        if img is None:
+            raise FileNotFoundError(f"Could not read image file: {image_input}")
+        return img
+    if isinstance(image_input, bytes):
+        img = cv2.imdecode(np.frombuffer(image_input, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("Could not decode image from provided bytes.")
+        return img
+    if isinstance(image_input, np.ndarray):
+        return image_input.copy()
+    raise TypeError(f"Unsupported image input type: {type(image_input)}")
+
+
+def _annotate_frame(
+    img_color: np.ndarray,
+    enhanced_gray: np.ndarray,
+    lowlight: bool,
+    status: str,
+    open_percent: Optional[int],
+    valid: bool,
+    tracking_mode: str,
+    inference_ms: float,
+    detected_y: Optional[int],
+    aruco_corners: Optional[np.ndarray],
+    y_closed: int,
+    y_open: int,
+    c_xmin: int,
+    calib: Mapping[str, Any],
+    scale_x: float,
+    output_path: Optional[Union[str, Path]],
+) -> Optional[str]:
+    """Render elevation ruler, marker outline, and status card onto the frame."""
+    annotated = cv2.merge([enhanced_gray, enhanced_gray, enhanced_gray]) if lowlight else img_color.copy()
+    travel_px = max(1, y_closed - y_open)
+
+    theme_map = {
+        "CLOSED": ((60, 210, 80), "DOOR CLOSED"),
+        "OPEN": ((60, 70, 240), "DOOR OPEN"),
+        "UNKNOWN": ((130, 130, 130), "DOOR UNKNOWN"),
+    }
+    theme_color, status_text = theme_map.get(status, ((0, 190, 255), f"DOOR {open_percent}%"))
+
+    # Vertical height ruler
+    door_left = int(calib.get("door_frame_left", 650) * scale_x)
+    door_right = int(calib.get("door_frame_right", 1450) * scale_x)
+    ruler_x = max(25, min(door_left - 30, c_xmin - 20))
+    cv2.line(annotated, (ruler_x, y_open), (ruler_x, y_closed), (220, 220, 220), 2)
+    for pct_tick in (0, 25, 50, 75, 100):
+        tick_y = int(y_closed - (pct_tick / 100.0) * travel_px)
+        cv2.line(annotated, (ruler_x - 8, tick_y), (ruler_x + 8, tick_y), (220, 220, 220), 2)
+        cv2.putText(annotated, f"{pct_tick}%", (ruler_x - 48, tick_y + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 230, 230), 1, cv2.LINE_AA)
+
+    # Horizontal door position line
+    curr_y = detected_y if detected_y is not None else (
+        int(y_closed - (open_percent / 100.0) * travel_px) if open_percent is not None else None
+    )
+    if curr_y is not None:
+        cv2.line(annotated, (door_left, curr_y), (door_right, curr_y), theme_color, 2, cv2.LINE_AA)
+
+    # ArUco marker polygon
+    if aruco_corners is not None:
+        pts_int = np.int32(aruco_corners).reshape((-1, 1, 2))
+        cv2.polylines(annotated, [pts_int], True, (0, 240, 255), 3, cv2.LINE_AA)
+        cv2.putText(annotated, "ARUCO #0 (100%)",
+                    (int(pts_int[0, 0, 0]), max(int(pts_int[0, 0, 1]) - 10, 25)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 240, 255), 2, cv2.LINE_AA)
+
+    # Status card & progress bar
+    card_x, card_y, card_w, card_h = 20, 75, 490, 100
+    overlay = annotated.copy()
+    cv2.rectangle(overlay, (card_x, card_y), (card_x + card_w, card_y + card_h), (20, 24, 33), -1)
+    cv2.addWeighted(overlay, 0.85, annotated, 0.15, 0, annotated)
+    cv2.rectangle(annotated, (card_x, card_y), (card_x + card_w, card_y + card_h), theme_color, 2)
+
+    title = status_text if open_percent is None else f"{status_text} ({open_percent}%)"
+    cv2.putText(annotated, title, (card_x + 15, card_y + 38),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.85, theme_color, 2, cv2.LINE_AA)
+
+    conf_str = "ArUco: 100%" if (tracking_mode == "ARUCO" and valid) else (
+        "Tag rejected" if tracking_mode == "ARUCO" else "No tag"
+    )
+    cv2.putText(annotated, f"{conf_str} | {inference_ms:.0f}ms", (card_x + 285, card_y + 35),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 215, 225), 1, cv2.LINE_AA)
+
+    bar_x, bar_y, bar_w, bar_h = card_x + 15, card_y + 55, card_w - 30, 24
+    cv2.rectangle(annotated, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (40, 45, 58), -1)
+    if open_percent is not None:
+        fill_w = int(bar_w * (open_percent / 100.0))
+        if fill_w > 0:
+            cv2.rectangle(annotated, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), theme_color, -1)
+    cv2.rectangle(annotated, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (160, 165, 180), 1)
+    bar_text = f"{open_percent}% OPEN" if open_percent is not None else "NO POSITION"
+    cv2.putText(annotated, bar_text, (bar_x + bar_w // 2 - 45, bar_y + 17),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+    if not output_path:
+        return None
+    save_path = Path(output_path)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(save_path), annotated)
+    return str(save_path)
+
+
+# ---------------------------------------------------------------------------
+# Public detection entry point
+# ---------------------------------------------------------------------------
 
 def detect_garage_status(
     image_input: Union[str, Path, bytes, np.ndarray],
     annotate: bool = False,
     output_annotated_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """
-    Detects whether the garage door is CLOSED, OPEN, or PARTIALLY OPEN,
-    and calculates the percentage (0% - 100%) it is open. When the marker
-    cannot be seen or the detection fails plausibility checks, no position
-    is reported: open_percent is None and status is "UNKNOWN".
-
-    Args:
-        image_input: File path, bytes, or numpy cv2 image.
-        annotate: If True, draws visual detection box, progress bar & ruler.
-        output_annotated_path: Path where annotated image should be saved.
-
-    Returns:
-        Dict with keys:
-            - status: "CLOSED", "PARTIALLY_OPEN", "OPEN", or "UNKNOWN"
-              (UNKNOWN whenever valid is False)
-            - open_percent: Optional[int] (0 to 100), or None when
-              valid=False — the system never invents a position it did
-              not see
-            - is_closed: bool
-            - is_open: bool
-            - confidence: float
-            - inference_ms: float
-            - tag_detected: bool
-            - valid: bool — a plausible detection occurred (False on a miss
-              or a plausibility rejection)
-            - rejection_reason: str or None — why the detection was rejected
-            - datum_y: int or None — the marker's vertical centre in pixels
-            - tracking_mode: "ARUCO" or "NONE"
-            - y_pos: int or None
-            - marker_box: (x, y, w, h) or None
-            - annotated_path: str or None
-            - lowlight: bool
-            - y_closed: int — calibrated closed position, scaled to this frame
-            - y_open: int — calibrated open position, scaled to this frame
-            - tag_panel: str
-    """
-    # 1. Load Image
-    if isinstance(image_input, (str, Path)):
-        img_color = cv2.imread(str(image_input))
-        if img_color is None:
-            raise FileNotFoundError(f"Could not read image file: {image_input}")
-    elif isinstance(image_input, bytes):
-        nparr = np.frombuffer(image_input, np.uint8)
-        img_color = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img_color is None:
-            raise ValueError("Could not decode image from provided bytes.")
-    elif isinstance(image_input, np.ndarray):
-        img_color = image_input.copy()
-    else:
-        raise TypeError(f"Unsupported image input type: {type(image_input)}")
-
+    """Detect ArUco marker #0 in a frame and compute door open percentage."""
+    img_color = _load_image(image_input)
     h_img, w_img = img_color.shape[:2]
 
-    # Load dynamic calibration configuration
     calib = load_calibration()
     ref_w, ref_h = calib.get("reference_resolution", [2304, 1296])
-
-    # Scale calibrated coordinates if image resolution is different from reference
     scale_x = w_img / float(ref_w)
     scale_y = h_img / float(ref_h)
 
@@ -426,558 +380,88 @@ def detect_garage_status(
     y_open = int(calib.get("y_open", 240) * scale_y)
     travel_px = max(1, y_closed - y_open)
 
-    # 3. Define Corridor along which the marker moves vertically
     t_start = time.perf_counter()
-
     c_xmin = int(w_img * calib.get("corridor_x_min_ratio", 0.32))
     c_xmax = int(w_img * calib.get("corridor_x_max_ratio", 0.58))
     c_ymin = int(h_img * calib.get("corridor_y_min_ratio", 0.12))
     c_ymax = int(h_img * calib.get("corridor_y_max_ratio", 0.75))
 
-    # 3b. Lighting-adaptive preprocessing — detect IR / low-light mode once
-    #     and use the enhanced grayscale for all subsequent detection steps.
-    enhanced_gray_full, _lowlight = preprocess_for_detection(img_color)
+    enhanced_gray, lowlight = preprocess_for_detection(img_color)
+    detect_img = enhanced_gray if lowlight else img_color
 
-    # Build an enhanced color-like image (3-ch) for ArUco when in low-light mode
-    # so that the corridor ROI extraction below stays consistent.
-    if _lowlight:
-        # Merge enhanced gray into all 3 channels so corridor crop keeps its dtype
-        img_for_aruco = cv2.merge([enhanced_gray_full, enhanced_gray_full, enhanced_gray_full])
-    else:
-        img_for_aruco = img_color
+    # Search the fast corridor ROI first, then fall back to the full frame
+    aruco = _detect_marker(detect_img, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax), lowlight=lowlight)
+    if aruco is None:
+        aruco = _detect_marker(detect_img, ARUCO_TARGET_ID, None, lowlight=lowlight)
 
-    # 4. Geometric detector: ArUco Marker ID 0
-    # First search the vertical corridor (takes ~1ms) using enhanced image
-    aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, (c_xmin, c_xmax, c_ymin, c_ymax), lowlight=_lowlight)
-    # If not found in corridor ROI, search the full enhanced frame
-    if aruco_res is None:
-        aruco_res = detect_aruco_marker(img_for_aruco, ARUCO_TARGET_ID, None, lowlight=_lowlight)
-
-    tag_detected = False
-    tracking_mode = "NONE"
-    marker_box = None
-    detected_y = None
-    aruco_corners = None
-    best_score = 0.0
-
-    if aruco_res is not None:
-        tag_detected = True
-        tracking_mode = "ARUCO"
-        best_score = 1.0
-        # center_y is the marker's vertical centre — the single position datum.
-        detected_y = aruco_res["center_y"]
-        marker_box = aruco_res["box"]
-        aruco_corners = aruco_res["corners"]
-
-    # End inference timer
     inference_ms = round((time.perf_counter() - t_start) * 1000, 1)
+
+    tag_detected = aruco is not None
+    tracking_mode = "ARUCO" if tag_detected else "NONE"
+    detected_y: Optional[int] = aruco["center_y"] if aruco else None
+    marker_box = aruco["box"] if aruco else None
+    aruco_corners = aruco["corners"] if aruco else None
 
     valid = False
     rejection_reason: Optional[str] = None
-    datum_y: Optional[int] = None
-    open_percent: Optional[int]
-
     if tag_detected and detected_y is not None:
-        datum_y = int(detected_y)
         valid, rejection_reason = check_plausibility(
-            {"datum_y": datum_y, "box": marker_box}, calib, scale_x, scale_y
+            {"datum_y": detected_y, "box": marker_box}, calib, scale_x, scale_y
         )
 
     if not valid:
-        # The system never invents a position it did not see: a miss or a
-        # plausibility rejection yields no position at all.
-        open_percent = None
+        open_percent: Optional[int] = None
         status = "UNKNOWN"
         is_closed = False
         is_open = False
     else:
-        lift_distance = y_closed - detected_y
-        raw_pct = (lift_distance / travel_px) * 100.0
+        raw_pct = ((y_closed - detected_y) / travel_px) * 100.0
         open_percent = int(round(np.clip(raw_pct, 0.0, 100.0)))
-
-        # Categorize status with deadbands
-        closed_db = calib.get("closed_deadband_percent", 3)
-        open_db = calib.get("open_deadband_percent", 95)
-        if open_percent <= closed_db:
-            status = "CLOSED"
-            open_percent = 0
-            is_closed = True
-            is_open = False
-        elif open_percent >= open_db:
-            status = "OPEN"
-            open_percent = 100
-            is_closed = False
-            is_open = True
+        if open_percent <= calib.get("closed_deadband_percent", 3.0):
+            status, open_percent, is_closed, is_open = "CLOSED", 0, True, False
+        elif open_percent >= calib.get("open_deadband_percent", 95.0):
+            status, open_percent, is_closed, is_open = "OPEN", 100, False, True
         else:
-            status = "PARTIALLY_OPEN"
-            is_closed = False
-            is_open = False
+            status, is_closed, is_open = "PARTIALLY_OPEN", False, False
 
-    # 6. Annotation / Visualization
     annotated_saved_path = None
     if annotate or output_annotated_path:
-        # In low-light / IR mode, annotate on top of the enhanced (brightened) frame
-        # so the web dashboard shows a visible, detail-rich image instead of a dark frame.
-        if _lowlight:
-            enhanced_bgr = cv2.merge([enhanced_gray_full, enhanced_gray_full, enhanced_gray_full])
-            annotated_img = enhanced_bgr
-        else:
-            annotated_img = img_color.copy()
-
-        # Modern vibrant status colors (BGR)
-        if status == "CLOSED":
-            theme_color = (60, 210, 80)     # Emerald Green
-            status_text = "DOOR CLOSED"
-        elif status == "OPEN":
-            theme_color = (60, 70, 240)     # Bright Coral/Red
-            status_text = "DOOR OPEN"
-        elif status == "UNKNOWN":
-            theme_color = (130, 130, 130)   # Grey — no position to show
-            status_text = "DOOR UNKNOWN"
-        else:
-            theme_color = (0, 190, 255)     # Amber / Yellow
-            status_text = f"DOOR {open_percent}%"
-
-        # 5a. Draw vertical height ruler along the side track
-        door_left = int(calib.get("door_frame_left", 650) * scale_x)
-        door_right = int(calib.get("door_frame_right", 1450) * scale_x)
-        ruler_x = max(25, min(door_left - 30, c_xmin - 20))
-        cv2.line(annotated_img, (ruler_x, y_open), (ruler_x, y_closed), (220, 220, 220), 2)
-        for pct_tick in [0, 25, 50, 75, 100]:
-            tick_y = int(y_closed - (pct_tick / 100.0) * travel_px)
-            cv2.line(annotated_img, (ruler_x - 8, tick_y), (ruler_x + 8, tick_y), (220, 220, 220), 2)
-            cv2.putText(
-                annotated_img,
-                f"{pct_tick}%",
-                (ruler_x - 48, tick_y + 5),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (230, 230, 230),
-                1,
-                cv2.LINE_AA,
-            )
-
-        # 5b. Draw horizontal door position line across the door width
-        curr_y = detected_y
-        if curr_y is None and open_percent is not None:
-            curr_y = int(y_closed - (open_percent / 100.0) * travel_px)
-        if curr_y is not None:
-            cv2.line(annotated_img, (door_left, curr_y), (door_right, curr_y), theme_color, 2, cv2.LINE_AA)
-
-        # 6a. Draw detected ArUco marker
-        if aruco_corners is not None:
-            pts_int = np.int32(aruco_corners).reshape((-1, 1, 2))
-            cv2.polylines(annotated_img, [pts_int], True, (0, 240, 255), 3, cv2.LINE_AA)
-            cv2.putText(
-                annotated_img,
-                "ARUCO #0 (100%)",
-                (int(pts_int[0, 0, 0]), max(int(pts_int[0, 0, 1]) - 10, 25)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 240, 255),
-                2,
-                cv2.LINE_AA,
-            )
-
-        # 6b. Status card overlay with graphical progress bar
-        card_x, card_y = 20, 75
-        card_w, card_h = 490, 100
-        overlay = annotated_img.copy()
-        cv2.rectangle(overlay, (card_x, card_y), (card_x + card_w, card_y + card_h), (20, 24, 33), -1)
-        cv2.addWeighted(overlay, 0.85, annotated_img, 0.15, 0, annotated_img)
-        cv2.rectangle(annotated_img, (card_x, card_y), (card_x + card_w, card_y + card_h), theme_color, 2)
-
-        # Status & percentage title
-        if open_percent is None:
-            display_status = status_text
-        else:
-            display_status = f"{status_text} ({open_percent}%)"
-        cv2.putText(
-            annotated_img,
-            display_status,
-            (card_x + 15, card_y + 38),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.85,
-            theme_color,
-            2,
-            cv2.LINE_AA,
+        annotated_saved_path = _annotate_frame(
+            img_color=img_color,
+            enhanced_gray=enhanced_gray,
+            lowlight=lowlight,
+            status=status,
+            open_percent=open_percent,
+            valid=valid,
+            tracking_mode=tracking_mode,
+            inference_ms=inference_ms,
+            detected_y=detected_y,
+            aruco_corners=aruco_corners,
+            y_closed=y_closed,
+            y_open=y_open,
+            c_xmin=c_xmin,
+            calib=calib,
+            scale_x=scale_x,
+            output_path=output_annotated_path,
         )
-
-        # Confidence & inference time text
-        if tracking_mode == "ARUCO" and valid:
-            conf_str = "ArUco: 100%"
-        elif tracking_mode == "ARUCO":
-            conf_str = "Tag rejected"
-        else:
-            conf_str = "No tag"
-        card_subtext = f"{conf_str} | {inference_ms:.0f}ms"
-        cv2.putText(
-            annotated_img,
-            card_subtext,
-            (card_x + 285, card_y + 35),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
-            (210, 215, 225),
-            1,
-            cv2.LINE_AA,
-        )
-
-        # Visual progress bar
-        bar_x, bar_y = card_x + 15, card_y + 55
-        bar_w, bar_h = card_w - 30, 24
-        cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (40, 45, 58), -1)
-        if open_percent is not None:
-            fill_w = int(bar_w * (open_percent / 100.0))
-            if fill_w > 0:
-                cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), theme_color, -1)
-        cv2.rectangle(annotated_img, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (160, 165, 180), 1)
-
-        # Progress bar centered text
-        bar_pct_text = f"{open_percent}% OPEN" if open_percent is not None else "NO POSITION"
-        cv2.putText(
-            annotated_img,
-            bar_pct_text,
-            (bar_x + int(bar_w / 2) - 45, bar_y + 17),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (255, 255, 255),
-            1,
-            cv2.LINE_AA,
-        )
-
-        if output_annotated_path:
-            save_path = Path(output_annotated_path)
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(save_path), annotated_img)
-            annotated_saved_path = str(save_path)
 
     return {
         "status": status,
         "open_percent": open_percent,
         "is_closed": is_closed,
         "is_open": is_open,
-        "confidence": max(0.0, float(best_score)),  # clamp: never expose negative scores
+        "confidence": 1.0 if tag_detected else 0.0,
         "inference_ms": inference_ms,
         "tag_detected": tag_detected,
         "valid": valid,
         "rejection_reason": rejection_reason,
-        "datum_y": datum_y,
+        "datum_y": detected_y,
         "tracking_mode": tracking_mode,
         "y_pos": detected_y,
         "marker_box": marker_box,
         "annotated_path": annotated_saved_path,
-        "lowlight": _lowlight,
+        "lowlight": lowlight,
         "y_closed": y_closed,
         "y_open": y_open,
         "tag_panel": calib.get("tag_panel", "middle"),
     }
-
-
-class DetectionSmoother:
-    """
-    Wraps detect_garage_status() with temporal hysteresis to prevent single-frame
-    flickers to OPEN=100% when the ArUco marker is momentarily not detected.
-
-    Strategy:
-      - Positive detection (tag found)  → update state immediately.
-      - Negative detection (tag missing) → only transition to OPEN after
-        `miss_threshold` consecutive missed frames.
-      - While within the miss window, hold the last known good position.
-
-    Usage::
-
-        smoother = DetectionSmoother(miss_threshold=4)
-        result = smoother.run(image_input, annotate=True, output_annotated_path=...)
-    """
-
-    def __init__(self, miss_threshold: int = 4):
-        self.miss_threshold = miss_threshold
-        self._consecutive_misses: int = 0
-        self._last_good: Optional[Dict[str, Any]] = None
-
-    def run(
-        self,
-        image_input,
-        annotate: bool = False,
-        output_annotated_path=None,
-    ) -> Dict[str, Any]:
-        """
-        Same signature as detect_garage_status(); adds temporal smoothing on top.
-        The returned dict has an extra key: ``smoothed`` (bool) indicating whether
-        the result was held from a previous frame rather than freshly detected.
-        """
-        raw = detect_garage_status(
-            image_input=image_input,
-            annotate=annotate,
-            output_annotated_path=output_annotated_path,
-        )
-
-        # Key the hold on validity, not tag-seen: a rejected detection
-        # (tag_detected=True, valid=False, open_percent=None) must route into
-        # the miss path so _last_good can only ever hold a valid position.
-        tag_found = raw.get("valid", False)
-
-        if tag_found:
-            # Good detection — reset miss counter and update last-known state
-            self._consecutive_misses = 0
-            self._last_good = dict(raw)
-            raw["smoothed"] = False
-            return raw
-
-        # Tag not detected this frame
-        self._consecutive_misses += 1
-
-        if self._consecutive_misses < self.miss_threshold and self._last_good is not None:
-            # Within the grace window — hold the last known good position
-            held = dict(self._last_good)
-            # Update fields that are always frame-accurate
-            held["inference_ms"] = raw["inference_ms"]
-            held["lowlight"] = raw["lowlight"]
-            held["annotated_path"] = raw["annotated_path"]
-            held["smoothed"] = True   # caller can display a "holding" indicator
-            return held
-
-        # Exceeded miss threshold — accept the raw (not-detected) result
-        self._last_good = None
-        raw["smoothed"] = False
-        return raw
-
-    def reset(self):
-        """Reset the smoother state (call when switching cameras or on reconnect)."""
-        self._consecutive_misses = 0
-        self._last_good = None
-
-
-def track_garage_door(
-
-    interval: float = 1.0,
-    duration: Optional[float] = None,
-    annotate: bool = False,
-    webhook_url: Optional[str] = None,
-    timeout: int = 5,
-    on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
-):
-    """
-    Continuously monitors and tracks the garage door in real-time as it opens or closes.
-
-    Args:
-        interval: Polling frequency in seconds (default: 1.0s).
-        duration: Optional maximum tracking duration in seconds. None for indefinite.
-        annotate: Save annotated frames in snapshots/.
-        webhook_url: Scrypted webhook URL.
-        timeout: Network timeout per frame in seconds.
-        on_update: Optional callback called on each detection.
-    """
-    try:
-        from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
-    except ImportError:
-        from .snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
-
-    url = webhook_url or DEFAULT_WEBHOOK_URL
-    start_time = time.time()
-    last_pct: Optional[int] = None
-
-    print("\n" + "=" * 65)
-    print("       GARAGE DOOR REAL-TIME MOVEMENT TRACKER")
-    print("=" * 65)
-    print(f" Polling camera every {interval:.1f}s. Press Ctrl+C to stop.")
-    print("=" * 65 + "\n")
-
-    try:
-        while True:
-            if duration and (time.time() - start_time) >= duration:
-                print(f"Completed tracking duration ({duration}s).")
-                break
-
-            t_now = datetime.now().strftime("%H:%M:%S")
-
-            try:
-                img_path = take_snapshot(
-                    base_url=url,
-                    output_dir="snapshots",
-                    custom_filename="live_tracking.jpg",
-                    timeout=timeout,
-                )
-            except Exception as e:
-                print(f"[{t_now}] Camera connection error: {e}", file=sys.stderr)
-                time.sleep(interval)
-                continue
-
-            annotated_out = "snapshots/live_tracking_annotated.jpg" if annotate else None
-            res = detect_garage_status(
-                image_input=img_path,
-                annotate=annotate,
-                output_annotated_path=annotated_out,
-            )
-
-            pct = res["open_percent"]
-            status = res["status"]
-
-            if pct is None:
-                # No position this frame: hold the last known position for
-                # the bar readout; the status column shows UNKNOWN.
-                motion = "◌ NO POSITION"
-            elif last_pct is None:
-                motion = "INITIAL"
-            elif pct > last_pct + 1:
-                motion = "▲ OPENING"
-            elif pct < last_pct - 1:
-                motion = "▼ CLOSING"
-            else:
-                motion = "● IDLE"
-
-            if pct is not None:
-                last_pct = pct
-
-            bar_len = 25
-            shown_pct = last_pct if last_pct is not None else 0
-            filled_len = int(bar_len * (shown_pct / 100.0))
-            bar = "#" * filled_len + "-" * (bar_len - filled_len)
-            pct_label = f"{last_pct:>3}%" if last_pct is not None else " ???%"
-
-            print(
-                f"[{t_now}] {motion:<10} | [{bar}] {pct_label} | Status: {status:<14} | Conf: {res['confidence']*100:.0f}% | Inf: {res['inference_ms']}ms"
-            )
-
-            if on_update:
-                res["motion"] = motion
-                on_update(res)
-
-            if duration and (time.time() - start_time) >= duration:
-                print(f"\nCompleted tracking duration ({duration}s).")
-                break
-
-            time.sleep(interval)
-
-    except KeyboardInterrupt:
-        print("\nTracking stopped by user.")
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Check and track how much the garage door is open (0% to 100%)."
-    )
-    parser.add_argument(
-        "image",
-        nargs="?",
-        default=None,
-        help="Path to snapshot image file. If omitted with --live, captures a live snapshot.",
-    )
-    parser.add_argument(
-        "--live",
-        action="store_true",
-        help="Fetch a fresh snapshot live from the camera before checking.",
-    )
-    parser.add_argument(
-        "--track",
-        "--watch",
-        action="store_true",
-        help="Continuously monitor and track garage door movement in real-time.",
-    )
-    parser.add_argument(
-        "--interval",
-        type=float,
-        default=1.0,
-        help="Polling interval in seconds for continuous tracking (default: 1.0s)",
-    )
-    parser.add_argument(
-        "--duration",
-        type=float,
-        default=None,
-        help="Optional max tracking duration in seconds",
-    )
-    parser.add_argument(
-        "-a",
-        "--annotate",
-        action="store_true",
-        help="Save an annotated image highlighting the detected marker, ruler and progress bar",
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        default=None,
-        help="Path to save the annotated image (defaults to snapshots/annotated_<name>.jpg)",
-    )
-    parser.add_argument(
-        "--url",
-        default=None,
-        help="Custom Scrypted webhook base URL",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=int,
-        default=5,
-        help="Network request timeout in seconds (default: 5s)",
-    )
-
-    args = parser.parse_args()
-
-    if args.track:
-        track_garage_door(
-            interval=args.interval,
-            duration=args.duration,
-            annotate=args.annotate,
-            webhook_url=args.url,
-            timeout=args.timeout,
-        )
-        return
-
-    image_path = args.image
-
-    if args.live or image_path is None:
-        try:
-            try:
-                from backend.vision.snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
-            except ImportError:
-                from .snapshot import DEFAULT_WEBHOOK_URL, take_snapshot
-
-            print("Capturing live snapshot from camera...")
-            captured = take_snapshot(
-                base_url=args.url or DEFAULT_WEBHOOK_URL,
-                timeout=args.timeout,
-            )
-            image_path = str(captured)
-        except Exception as e:
-            print(f"Error capturing snapshot: {e}", file=sys.stderr)
-            sys.exit(2)
-
-    image_file = Path(image_path)
-    if not image_file.exists():
-        print(f"Image not found: {image_file}", file=sys.stderr)
-        sys.exit(2)
-
-    annotated_out = args.output
-    if args.annotate and not annotated_out:
-        annotated_out = str(
-            image_file.parent / f"annotated_{image_file.stem}.jpg"
-        )
-
-    result = detect_garage_status(
-        image_input=image_file,
-        annotate=args.annotate or bool(annotated_out),
-        output_annotated_path=annotated_out,
-    )
-
-    status = result["status"]
-    pct = result["open_percent"]
-    conf = result["confidence"] * 100
-
-    bar_len = 25
-    filled_len = int(bar_len * (pct / 100.0)) if pct is not None else 0
-    bar = "=" * filled_len + " " * (bar_len - filled_len)
-    pct_label = f"{pct}%" if pct is not None else "NO POSITION"
-
-    print("=" * 45)
-    print(f"  GARAGE DOOR STATUS : {status}")
-    print(f"  OPEN PERCENTAGE    : {pct_label} [{bar}]")
-    print(f"  Confidence         : {conf:.1f}%")
-    print(f"  Inference Time     : {result['inference_ms']} ms")
-    if result["annotated_path"]:
-        print(f"  Annotated image    : {result['annotated_path']}")
-    print("=" * 45)
-
-    sys.exit(0 if result["is_closed"] else 1)
-
-
-if __name__ == "__main__":
-    main()

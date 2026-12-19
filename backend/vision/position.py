@@ -18,7 +18,7 @@ from statistics import median
 class PositionEstimator:
     """Keeps the last ``window`` valid positions and reports their median."""
 
-    def __init__(self, window: int = 5) -> None:
+    def __init__(self, window: int = 3) -> None:
         self._window: deque = deque(maxlen=window)
 
     def push(self, position_pct: float | None) -> int | None:

@@ -133,7 +133,7 @@ def _position_window(calibration: dict) -> int:
     rather than a crash. Validating here makes all three fail the same way, at
     the point the value is read, so the caller's guard rejects them alike.
     """
-    window = calibration.get("position_window", 5)
+    window = calibration.get("position_window", 3)
     if not isinstance(window, int) or window < 1:
         raise ValueError(f"position_window must be a positive int, got {window!r}")
     return window
@@ -495,69 +495,65 @@ class HomeAssistantMQTTBridge:
                 self.handle_status_disabled(disabled)
                 return
 
-            # When the garage door button is pressed, immediately switch to fast mode!
-            self.trigger_fast_polling()
-
-            # Set commanded state immediately so Home Assistant UI does not snap back during motor startup delay
-            if payload in ["OPEN", "OPENING"]:
-                self.current_state = "opening"
-                self._command_mailbox.submit(
-                    Command(kind="open", direction="opening", at=time.monotonic())
-                )
-                self.client.publish(STATE_TOPIC, payload="opening", qos=0, retain=True)
-                if self.enable_web:
-                    GLOBAL_STATE.motion = "opening"
-                    GLOBAL_STATE.status = "OPENING"
-                    GLOBAL_STATE.broadcast_ws()
-            elif payload in ["CLOSE", "CLOSING"]:
-                self.current_state = "closing"
-                self._command_mailbox.submit(
-                    Command(kind="close", direction="closing", at=time.monotonic())
-                )
-                self.client.publish(STATE_TOPIC, payload="closing", qos=0, retain=True)
-                if self.enable_web:
-                    GLOBAL_STATE.motion = "closing"
-                    GLOBAL_STATE.status = "CLOSING"
-                    GLOBAL_STATE.broadcast_ws()
-            elif payload == "STOP":
-                self._command_mailbox.submit(Command(kind="stop", at=time.monotonic()))
-                self.current_state = (
-                    "open"
-                    if self.current_pct > self._state_config.closed_deadband_percent
-                    else "closed"
-                )
-
             if topic == COMMAND_TOPIC:
-                # The current_pct guards stay on the callback thread (they
-                # read bridge state); the blocking HA press moves off it.
-                if payload == "OPEN":
+                prev_state = self.current_state
+                now = time.monotonic()
+
+                if payload in ["OPEN", "OPENING"]:
                     if not self._has_evidence():
-                        # Cold start with the door parked open: no valid frame
-                        # yet means no evidence of where the door is, and the
-                        # trigger is a toggle -- a blind press would close it.
                         print(
                             "No valid frame yet; ignoring OPEN to avoid a blind toggle.",
                             flush=True,
                         )
-                    elif self.current_state == "open" or self.current_pct >= 90:
+                    elif prev_state in ("open", "opening") or self.current_pct >= 90:
                         print("Door is already open/opening; ignoring OPEN command.", flush=True)
-                    elif (
-                        time.monotonic() - self._last_open_press_at
-                        < OPEN_PRESS_DEBOUNCE_SEC
-                    ):
+                    elif now - self._last_open_press_at < OPEN_PRESS_DEBOUNCE_SEC:
                         print("Duplicate OPEN within debounce; ignoring command.", flush=True)
                     else:
-                        self._last_open_press_at = time.monotonic()
+                        self._last_open_press_at = now
+                        self.trigger_fast_polling()
+                        self.current_state = "opening"
+                        self._command_mailbox.submit(
+                            Command(kind="open", direction="opening", at=now)
+                        )
+                        self.client.publish(STATE_TOPIC, payload="opening", qos=0, retain=True)
+                        if self.enable_web:
+                            GLOBAL_STATE.motion = "opening"
+                            GLOBAL_STATE.status = "OPENING"
+                            GLOBAL_STATE.broadcast_ws()
                         self._task_runner.submit(lambda: self.trigger_garage_button())
-                elif payload == "CLOSE":
-                    if self.current_pct > 10:
-                        self._task_runner.submit(lambda: self.trigger_garage_button())
-                    else:
+                elif payload in ["CLOSE", "CLOSING"]:
+                    if not self._has_evidence():
+                        print(
+                            "No valid frame yet; ignoring CLOSE to avoid a blind toggle.",
+                            flush=True,
+                        )
+                    elif prev_state in ("closed", "closing") and self.current_pct <= 10:
                         print("Door is already closed/closing; ignoring CLOSE command.", flush=True)
+                    else:
+                        self.trigger_fast_polling()
+                        self.current_state = "closing"
+                        self._command_mailbox.submit(
+                            Command(kind="close", direction="closing", at=now)
+                        )
+                        self.client.publish(STATE_TOPIC, payload="closing", qos=0, retain=True)
+                        if self.enable_web:
+                            GLOBAL_STATE.motion = "closing"
+                            GLOBAL_STATE.status = "CLOSING"
+                            GLOBAL_STATE.broadcast_ws()
+                        self._task_runner.submit(lambda: self.trigger_garage_button())
                 elif payload == "STOP":
-                    if self.current_state in ["opening", "closing"]:
+                    self.trigger_fast_polling()
+                    self._command_mailbox.submit(Command(kind="stop", at=now))
+                    self.current_state = (
+                        "open"
+                        if self.current_pct > self._state_config.closed_deadband_percent
+                        else "closed"
+                    )
+                    if prev_state in ("opening", "closing"):
                         self._task_runner.submit(lambda: self.trigger_garage_button())
             elif "trigger" in topic:
+                self.trigger_fast_polling()
                 self._command_mailbox.submit(Command(kind="trigger", at=time.monotonic()))
                 print(f"[*] Button trigger notification received on {topic}. Fast tracking active.", flush=True)
         except Exception as e:
@@ -672,7 +668,6 @@ class HomeAssistantMQTTBridge:
         self._refresh_calibration()
 
         valid = bool(res.get("valid", False))
-        self._seen_valid = self._seen_valid or valid
 
         # One atomic read-and-clear: a command submitted by the MQTT thread
         # after this drain is kept for the next frame, never overwritten.
@@ -686,6 +681,15 @@ class HomeAssistantMQTTBridge:
             ),
             command,
         )
+        # Once a missing tag confirms OPEN, clear stale pre-open positions so
+        # they cannot bias the median when the door later re-enters view.
+        if door_state.reason == "tag_missing_open":
+            self._estimator.reset()
+
+        # Evidence is established as soon as we see a valid tag OR the state
+        # machine reaches a mapped state from working camera frames (e.g. cold
+        # start with the door already open).
+        self._seen_valid = self._seen_valid or valid or (door_state.ha_state is not None)
         if door_state.position_pct is not None:
             self.current_pct = door_state.position_pct
         return door_state
@@ -911,8 +915,14 @@ class HomeAssistantMQTTBridge:
 
                 # Update Live Webview Dashboard with current polling mode and frequency
                 if self.enable_web:
+                    dashboard_res = dict(res)
+                    if door_state.ha_state is not None:
+                        dashboard_res["status"] = door_state.state
+                        dashboard_res["open_percent"] = pct
+                        dashboard_res["is_closed"] = door_state.state == "CLOSED"
+                        dashboard_res["is_open"] = door_state.state == "OPEN"
                     GLOBAL_STATE.update(
-                        res,
+                        dashboard_res,
                         motion=motion,
                         jpeg_bytes=img_bytes,
                         poll_interval=sleep_time,
