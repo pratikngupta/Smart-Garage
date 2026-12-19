@@ -406,6 +406,19 @@ class DoorStateMachine:
         if self._state not in ("OPENING", "CLOSING"):
             self._stall_count = 0
             return reason
+        if self._command_window_open() and (
+            pct <= self._config.closed_deadband_percent
+            or pct >= self._config.open_deadband_percent
+        ):
+            # Motor-startup grace: flat frames inside a terminal deadband
+            # during an unconfirmed commanded move are the opener taking
+            # up, not a stall. At 0.3s polling a slow start keeps the
+            # marker in the deadband for ~1.5s; counting those flat frames
+            # entered STALLED (which publishes open and clears the command
+            # window) and the next deadband frames then confirmed CLOSED
+            # on a door that was on its way up.
+            self._stall_count = 0
+            return reason
         if (
             self._last_valid_pct is not None
             and abs(pct - self._last_valid_pct)

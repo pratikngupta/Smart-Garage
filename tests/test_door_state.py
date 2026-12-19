@@ -600,3 +600,15 @@ class OpeningBlindSpotTests(TestCase):
         for _ in range(4):
             state = self.feed(valid=False, pct=None)
         assert state.state == "UNKNOWN"
+
+    def test_slow_commanded_opening_start_does_not_stall(self):
+        # 21:19 incident: a slow opener start keeps the marker inside the
+        # closed deadband for ~1.5s; counting those flat frames entered
+        # STALLED (which publishes open and clears the command window) and
+        # the next deadband frames then confirmed CLOSED on a moving door.
+        self.confirm_closed()
+        self.feed(command=Command("open", "opening", self.now), pct=0)
+        for _ in range(6):
+            state = self.feed(pct=0)  # motor startup, still in deadband
+        assert state.state == "OPENING"
+        assert state.ha_state == "opening"
