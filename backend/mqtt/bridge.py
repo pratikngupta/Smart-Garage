@@ -133,7 +133,7 @@ def _position_window(calibration: dict) -> int:
     rather than a crash. Validating here makes all three fail the same way, at
     the point the value is read, so the caller's guard rejects them alike.
     """
-    window = calibration.get("position_window", 3)
+    window = calibration.get("position_window", 1)
     if not isinstance(window, int) or window < 1:
         raise ValueError(f"position_window must be a positive int, got {window!r}")
     return window

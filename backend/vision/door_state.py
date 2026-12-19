@@ -17,13 +17,17 @@ Rules
 1. Camera error (``camera_ok=False``): hold state, flag ``stale=True``.
    Never fabricate open or closed from a dead camera.
 2. Tag visible in closed deadband (``pct <= closed_deadband_percent``):
-   confirm ``CLOSED`` (0%) after ``confirm_closed_frames`` consecutive frames,
+   confirm ``CLOSED`` (0%) after ``confirm_closed_frames`` consecutive frames
+   (default 1 — ArUco ID #0 + plausibility checks make false closed frames
+   negligible, and 1 frame avoids multi-minute delays at 30s idle polling),
    unless inside the brief motor-startup grace window after an OPEN command.
 3. Tag visible in open deadband (``pct >= open_deadband_percent``):
    confirm ``OPEN`` (100%) after ``confirm_open_frames`` consecutive frames.
 4. Tag visible mid-travel:
    - Moving beyond ``motion_deadband_percent`` -> ``OPENING`` or ``CLOSING``.
-   - Steady for ``settle_frames`` -> ``OPEN`` at the observed percentage.
+   - Steady for ``settle_sec`` seconds -> ``OPEN`` at the observed percentage
+     (time-based so cached camera frames during fast polling don't prematurely
+     settle and cancel fast polling).
 5. Tag missing on a working camera (``camera_ok=True, valid=False``):
    - During the brief grace window after a CLOSE command (door descending
      from ceiling out of view), hold ``CLOSING``.
@@ -55,11 +59,11 @@ class DoorStateConfig:
 
     closed_deadband_percent: float = 3.0
     open_deadband_percent: float = 95.0
-    confirm_closed_frames: int = 3
-    confirm_open_frames: int = 2
+    confirm_closed_frames: int = 1
+    confirm_open_frames: int = 1
     miss_hold_frames: int = 4
     motion_deadband_percent: float = 2.0
-    settle_frames: int = 3
+    settle_sec: float = 5.0
     open_grace_sec: float = 10.0
     close_grace_sec: float = 15.0
     health_window: int = 20
@@ -77,10 +81,12 @@ class DoorStateConfig:
                 f"open_deadband_percent <= 100, got closed={config.closed_deadband_percent}, "
                 f"open={config.open_deadband_percent}"
             )
-        for name in ("confirm_closed_frames", "confirm_open_frames", "miss_hold_frames", "settle_frames", "health_window"):
+        for name in ("confirm_closed_frames", "confirm_open_frames", "miss_hold_frames", "health_window"):
             val = getattr(config, name)
             if not isinstance(val, int) or val < 1:
                 raise ValueError(f"{name} must be a positive int, got {val!r}")
+        if config.settle_sec < 0:
+            raise ValueError(f"settle_sec must be non-negative, got {config.settle_sec!r}")
         return config
 
 
@@ -136,7 +142,7 @@ class DoorStateMachine:
         self._confirmed = False
         self._closed_run = 0
         self._open_run = 0
-        self._flat_run = 0
+        self._flat_since: float | None = None
         self._miss_count = 0
         self._stale = False
         self._health: deque[bool] = deque(maxlen=self._config.health_window)
@@ -185,7 +191,7 @@ class DoorStateMachine:
             self._command_until = command.at + self._config.open_grace_sec
             self._closed_run = 0
             self._open_run = 0
-            self._flat_run = 0
+            self._flat_since = None
         elif direction == "closing":
             self._state = "CLOSING"
             self._confirmed = False
@@ -193,7 +199,7 @@ class DoorStateMachine:
             self._command_until = command.at + self._config.close_grace_sec
             self._closed_run = 0
             self._open_run = 0
-            self._flat_run = 0
+            self._flat_since = None
             self._miss_count = 0
 
     def _clear_command(self) -> None:
@@ -209,7 +215,7 @@ class DoorStateMachine:
     def _handle_tag_missing(self, now: float) -> DoorState:
         self._closed_run = 0
         self._open_run = 0
-        self._flat_run = 0
+        self._flat_since = None
         self._miss_count += 1
 
         if self._in_close_grace(now):
@@ -238,7 +244,7 @@ class DoorStateMachine:
 
         if pct <= self._config.closed_deadband_percent:
             self._open_run = 0
-            self._flat_run = 0
+            self._flat_since = None
             if self._in_open_grace(now):
                 self._closed_run = 0
                 return self._snapshot("opening_grace_hold")
@@ -256,7 +262,7 @@ class DoorStateMachine:
 
         if pct >= self._config.open_deadband_percent:
             self._closed_run = 0
-            self._flat_run = 0
+            self._flat_since = None
             self._clear_command()
             self._open_run += 1
             if self._open_run >= self._config.confirm_open_frames:
@@ -277,13 +283,14 @@ class DoorStateMachine:
             prev_pct is not None
             and abs(pct - prev_pct) > self._config.motion_deadband_percent
         ):
-            self._flat_run = 0
+            self._flat_since = None
             self._state = "OPENING" if pct > prev_pct else "CLOSING"
             self._confirmed = False
             return self._snapshot("motion_observed")
 
-        self._flat_run += 1
-        if self._flat_run >= self._config.settle_frames:
+        if self._flat_since is None:
+            self._flat_since = now
+        if now - self._flat_since >= self._config.settle_sec:
             self._state = "OPEN"
             self._confirmed = True
             self._last_confirmed_at = now
