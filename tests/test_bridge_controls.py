@@ -1016,6 +1016,7 @@ class OpenCommandDebounceTests(TestCase):
 
     def test_duplicate_open_within_debounce_presses_once(self):
         bridge = self._bridge()
+        bridge._seen_valid = True  # past cold start; this test is about debounce
         clock = [1000.0]
         presses = []
         with mock.patch("time.monotonic", side_effect=lambda: clock[0]), mock.patch.object(
@@ -1027,3 +1028,14 @@ class OpenCommandDebounceTests(TestCase):
             clock[0] += 30.0
             bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
         assert len(presses) == 2, presses
+
+    def test_open_before_any_valid_frame_is_ignored(self):
+        # Cold start with the door parked open must not blindly toggle:
+        # no valid frame means no evidence of door position.
+        bridge = self._bridge()
+        presses = []
+        with mock.patch.object(
+            bridge, "trigger_garage_button", side_effect=lambda: presses.append(1)
+        ), mock.patch.object(bridge._task_runner, "submit", side_effect=lambda fn: fn()):
+            bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
+        assert presses == []

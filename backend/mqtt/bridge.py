@@ -531,7 +531,15 @@ class HomeAssistantMQTTBridge:
                 # The current_pct guards stay on the callback thread (they
                 # read bridge state); the blocking HA press moves off it.
                 if payload == "OPEN":
-                    if self.current_state == "open" or self.current_pct >= 90:
+                    if not self._has_evidence():
+                        # Cold start with the door parked open: no valid frame
+                        # yet means no evidence of where the door is, and the
+                        # trigger is a toggle -- a blind press would close it.
+                        print(
+                            "No valid frame yet; ignoring OPEN to avoid a blind toggle.",
+                            flush=True,
+                        )
+                    elif self.current_state == "open" or self.current_pct >= 90:
                         print("Door is already open/opening; ignoring OPEN command.", flush=True)
                     elif (
                         time.monotonic() - self._last_open_press_at
