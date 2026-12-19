@@ -4,9 +4,9 @@ import sys
 
 # Ensure standard output and error are flushed immediately to Docker logs
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(line_buffering=True)  # pyright: ignore[reportAttributeAccessIssue]
 if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)  # pyright: ignore[reportAttributeAccessIssue]
 
 from backend.vision.snapshot import DEFAULT_WEBHOOK_URL  # noqa: E402
 

@@ -998,3 +998,32 @@ class OffThreadExternalCallTests(TestCase):
         assert post.call_count == 1, post.call_args_list
         sleep.assert_not_called()
         assert "401" in stderr.getvalue(), stderr.getvalue()
+
+
+class OpenCommandDebounceTests(TestCase):
+    """The trigger is a toggle: a duplicate OPEN must not press it twice.
+
+    20:57 incident: a second door/set OPEN while the door was opening at
+    43% pressed the wall-button trigger again and reversed the door back
+    down. OPEN is ignored while the door is open and debounced against
+    fast retries; a genuine retry after the debounce window still goes.
+    """
+
+    def _bridge(self):
+        bridge = HomeAssistantMQTTBridge(enable_web=False, ha_url="", ha_token="")
+        bridge.client = FakeMQTTClient()
+        return bridge
+
+    def test_duplicate_open_within_debounce_presses_once(self):
+        bridge = self._bridge()
+        clock = [1000.0]
+        presses = []
+        with mock.patch("time.monotonic", side_effect=lambda: clock[0]), mock.patch.object(
+            bridge, "trigger_garage_button", side_effect=lambda: presses.append(1)
+        ), mock.patch.object(bridge._task_runner, "submit", side_effect=lambda fn: fn()):
+            bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
+            clock[0] += 5.0
+            bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
+            clock[0] += 30.0
+            bridge._on_message(bridge.client, None, FakeMessage(COMMAND_TOPIC, "OPEN"))
+        assert len(presses) == 2, presses

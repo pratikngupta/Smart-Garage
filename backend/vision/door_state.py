@@ -157,7 +157,7 @@ class DoorStateMachine:
         ):
             if self._command_window_open():
                 return self._handle_miss_in_command_window(observation.now)
-            return self._handle_miss()
+            return self._handle_miss(observation.now)
 
         self._miss_count = 0
         self._stale = False
@@ -166,8 +166,18 @@ class DoorStateMachine:
 
         # Terminal confirmation runs. Deadband comparisons are inclusive: a
         # position exactly on the deadband counts as closed/open.
+        # A commanded opening that vision has not corroborated yet is in
+        # progress: the first seconds of travel sit inside the closed
+        # deadband, and confirming closed there would latch CLOSED into a
+        # door that is on its way up (and cancel fast polling with it).
+        opening_unconfirmed = (
+            self._command_window_open() and self._command_direction == "opening"
+        )
         if pct <= self._config.closed_deadband_percent:
-            self._closed_run += 1
+            if opening_unconfirmed:
+                self._closed_run = 0
+            else:
+                self._closed_run += 1
             self._open_run = 0
         elif pct >= self._config.open_deadband_percent:
             self._open_run += 1
@@ -322,7 +332,7 @@ class DoorStateMachine:
         self._degraded = False
         return self._snapshot("command_window_hold")
 
-    def _handle_miss(self) -> DoorState:
+    def _handle_miss(self, now: float) -> DoorState:
         """Hold, then degrade, then fall back to UNKNOWN across misses.
 
         Kept as its own method so Task 3 can gate it: while a commanded
@@ -349,6 +359,26 @@ class DoorStateMachine:
             self._stale = True
             self._degraded = False
             return self._snapshot("miss_hold")
+
+        if (
+            self._state == "OPENING"
+            and self._confirmed
+            and self._last_valid_pct is not None
+            and self._last_valid_pct > self._config.closed_deadband_percent
+        ):
+            # The marker is only in view for the lower part of travel: a
+            # persistently lost tag on a confirmed opening means the door
+            # has risen past the view ceiling, not that it came back down.
+            # Promote to OPEN -- over-reporting open is safe, a closed
+            # report on an open door is the dangerous direction.
+            self._state = "OPEN"
+            self._confirmed = True
+            self._last_confirmed_at = now
+            self._last_confirmed_ha_state = "open"
+            self._clear_command_window()
+            self._stale = True
+            self._degraded = True
+            return self._snapshot("opening_lost_tag_promoted_open")
 
         if self._confirmed:
             # Beyond the hold window: a previously confirmed terminal state

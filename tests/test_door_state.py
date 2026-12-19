@@ -539,3 +539,64 @@ class ConfigPlumbingTests(TestCase):
             assert "6" in message
         else:
             raise AssertionError("expected ValueError for confirm_closed_frames=6")
+
+
+class OpeningBlindSpotTests(TestCase):
+    """Regression tests for the 2026-12-18 fully-open blind spot incident.
+
+    The ArUco marker is only in view for the lower part of travel and the
+    first seconds of opening sit inside the closed deadband. Two failure
+    modes pinned here: a commanded opening must not be confirmed closed
+    at the deadband, and a confirmed opening that loses its tag past the
+    hold window must promote to open instead of falling back to
+    closed/unknown.
+    """
+
+    def setUp(self):
+        self.machine = DoorStateMachine(DoorStateConfig())
+        self.now = 0.0
+
+    def feed(self, command=None, **kwargs):
+        state = self.machine.update(obs(now=self.now, **kwargs), command)
+        self.now += 1.0
+        return state
+
+    def confirm_closed(self):
+        for _ in range(3):
+            self.feed(pct=0)
+
+    def test_commanded_opening_not_confirmed_closed_at_deadband(self):
+        # 20:49 incident: three 0% frames two seconds into a commanded
+        # opening confirmed CLOSED and cancelled fast polling.
+        self.confirm_closed()
+        self.feed(command=Command("open", "opening", self.now), pct=0)
+        state = self.feed(pct=0)
+        state = self.feed(pct=0)
+        state = self.feed(pct=0)
+        assert state.state == "OPENING"
+        assert state.confirmed is False
+        assert state.ha_state == "opening"
+
+    def test_corroborated_opening_lost_tag_promotes_to_open(self):
+        # The marker leaves the view for the upper half of travel: a
+        # persistently lost tag on a confirmed opening means the door
+        # reached the top, not that it came back down.
+        self.confirm_closed()
+        self.feed(command=Command("open", "opening", self.now), pct=0)
+        self.feed(pct=30)  # mid-travel corroboration -> confirmed OPENING
+        for _ in range(3):
+            state = self.feed(valid=False, pct=None)  # hold, stale
+            assert state.state == "OPENING"
+        state = self.feed(valid=False, pct=None)  # hold expired -> promote
+        assert state.state == "OPEN"
+        assert state.ha_state == "open"
+        assert state.confirmed is True
+
+    def test_unconfirmed_opening_lost_tag_still_unknown(self):
+        # The promotion stays gated on a confirmed opening: vision-only
+        # motion past the hold window still falls to UNKNOWN.
+        self.confirm_closed()
+        self.feed(pct=50)  # motion entry -> OPENING, unconfirmed
+        for _ in range(4):
+            state = self.feed(valid=False, pct=None)
+        assert state.state == "UNKNOWN"

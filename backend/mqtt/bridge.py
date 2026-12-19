@@ -102,6 +102,13 @@ _RULER_KEYS = (
 # journey; nothing here may treat it as "no evidence".
 UNMAPPED_STATE = "unknown"
 
+# Debounce for OPEN commands: the trigger is a wall-button-style toggle, so a
+# duplicate OPEN arriving while the door is starting to open would press it
+# again and reverse the door back down. Retries inside this window are
+# swallowed; a genuine retry after a failed move (the state machine faults at
+# travel_timeout_sec) still goes through.
+OPEN_PRESS_DEBOUNCE_SEC = 20.0
+
 
 # Consecutive snapshot failures before the cover is declared offline. Each
 # failed frame costs a full IDLE_INTERVAL (3s by default), so three failures is
@@ -210,7 +217,9 @@ class HomeAssistantMQTTBridge:
         GLOBAL_STATE.ha_configured = bool(self.ha_url and self.ha_token)
 
         self.client = mqtt.Client(
-            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            # paho-mqtt exposes CallbackAPIVersion at runtime; the type stubs
+            # for older paho releases do not re-export it.
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,  # pyright: ignore[reportPrivateImportUsage]
             client_id=self.client_id,
         )
         if self.username:
@@ -230,6 +239,7 @@ class HomeAssistantMQTTBridge:
         self.running = False
         self.current_state = "closed"
         self.current_pct = 0
+        self._last_open_press_at = 0.0
 
     def _refresh_calibration(self) -> None:
         """Adopt a changed calibration and drop positions measured under the old one.
@@ -521,10 +531,16 @@ class HomeAssistantMQTTBridge:
                 # The current_pct guards stay on the callback thread (they
                 # read bridge state); the blocking HA press moves off it.
                 if payload == "OPEN":
-                    if self.current_pct < 90:
-                        self._task_runner.submit(lambda: self.trigger_garage_button())
-                    else:
+                    if self.current_state == "open" or self.current_pct >= 90:
                         print("Door is already open/opening; ignoring OPEN command.", flush=True)
+                    elif (
+                        time.monotonic() - self._last_open_press_at
+                        < OPEN_PRESS_DEBOUNCE_SEC
+                    ):
+                        print("Duplicate OPEN within debounce; ignoring command.", flush=True)
+                    else:
+                        self._last_open_press_at = time.monotonic()
+                        self._task_runner.submit(lambda: self.trigger_garage_button())
                 elif payload == "CLOSE":
                     if self.current_pct > 10:
                         self._task_runner.submit(lambda: self.trigger_garage_button())
