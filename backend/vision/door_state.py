@@ -360,17 +360,20 @@ class DoorStateMachine:
             self._degraded = False
             return self._snapshot("miss_hold")
 
-        if (
+        # Past the hold window the tag is persistently lost. The marker
+        # only sits in view for the lower part of travel -- a shut door has
+        # it on the 0% line -- so a lost tag means the door is not closed:
+        # report open, the safe direction, rather than holding closed or
+        # dropping to unknown. A door on its way up that loses its tag has
+        # risen past the view ceiling; a confirmed-closed door that loses
+        # its tag has left the closed position.
+        if self._state == "CLOSED" or (
             self._state == "OPENING"
-            and self._confirmed
-            and self._last_valid_pct is not None
-            and self._last_valid_pct > self._config.closed_deadband_percent
+            and (
+                self._last_valid_pct is None
+                or self._last_valid_pct > self._config.closed_deadband_percent
+            )
         ):
-            # The marker is only in view for the lower part of travel: a
-            # persistently lost tag on a confirmed opening means the door
-            # has risen past the view ceiling, not that it came back down.
-            # Promote to OPEN -- over-reporting open is safe, a closed
-            # report on an open door is the dangerous direction.
             self._state = "OPEN"
             self._confirmed = True
             self._last_confirmed_at = now
@@ -378,7 +381,7 @@ class DoorStateMachine:
             self._clear_command_window()
             self._stale = True
             self._degraded = True
-            return self._snapshot("opening_lost_tag_promoted_open")
+            return self._snapshot("lost_tag_reported_open")
 
         if self._confirmed:
             # Beyond the hold window: a previously confirmed terminal state

@@ -173,12 +173,16 @@ class MissHandlingTests(TestCase):
         assert state.stale is True
         assert state.confirmed is True
 
-    def test_miss_beyond_hold_degrades_but_keeps_state(self):
+    def test_closed_lost_tag_reports_open(self):
+        # A shut door keeps the marker on the 0% line; a persistently lost
+        # tag past the hold window means the door left the closed position,
+        # so report open (the safe direction), degraded and stale.
         self.confirm_closed()
         state = self.feed_misses(4)  # miss_hold_frames default is 4
-        assert state.state == "CLOSED"
+        assert state.state == "OPEN"
+        assert state.ha_state == "open"
         assert state.degraded is True
-        assert state.ha_state == "closed"
+        assert state.stale is True
 
     def test_miss_without_confirmed_state_goes_unknown(self):
         state = self.feed_misses(4)
@@ -204,16 +208,15 @@ class MissHandlingTests(TestCase):
         assert state.position_pct == 0
         assert state.position_pct != 100
 
-    def test_miss_during_unconfirmed_motion_goes_unknown(self):
-        # Pins the Task 2 fallback that Task 3 gates: vision-only motion
-        # enters OPENING unconfirmed, and misses past the hold window fall
-        # to UNKNOWN because nothing confirmed the move. Only a commanded
-        # move (see CommandHandlingTests) is held inside an open window.
+    def test_unconfirmed_motion_lost_tag_reports_open(self):
+        # Vision-only motion that loses its tag has risen past the view
+        # ceiling: the door is not closed, so report open rather than
+        # dropping to unknown.
         self.confirm_closed()
         self.feed(pct=50)  # motion entry -> OPENING, unconfirmed
         state = self.feed_misses(4)
-        assert state.state == "UNKNOWN"
-        assert state.confirmed is False
+        assert state.state == "OPEN"
+        assert state.confirmed is True
 
     def test_valid_frame_resets_miss_counter(self):
         # 2 misses, 1 valid frame, 3 misses must still hold: the valid frame
@@ -328,8 +331,10 @@ class CommandHandlingTests(TestCase):
         # apply, with no command window holding the state.
         state = self.feed(pct=50)
         assert state.state == "OPENING"
+        # A lost tag past the hold window means the door left the closed
+        # position: report open, not unknown.
         state = self.feed_misses(4)
-        assert state.state == "UNKNOWN"
+        assert state.state == "OPEN"
 
     def test_stop_cancels_the_command_window(self):
         self.directed_open()
@@ -478,7 +483,9 @@ class CameraHealthTests(TestCase):
             self.feed(valid=False, pct=None)
         state = self.feed(pct=0)  # camera recovers: one valid frame
         assert state.degraded is True
-        assert state.ha_state == "closed"
+        # The lost tag already reported the door open; recovery keeps the
+        # open report while health is still below the minimum.
+        assert state.ha_state == "open"
 
 
 class ConfigPlumbingTests(TestCase):
@@ -592,15 +599,6 @@ class OpeningBlindSpotTests(TestCase):
         assert state.ha_state == "open"
         assert state.confirmed is True
 
-    def test_unconfirmed_opening_lost_tag_still_unknown(self):
-        # The promotion stays gated on a confirmed opening: vision-only
-        # motion past the hold window still falls to UNKNOWN.
-        self.confirm_closed()
-        self.feed(pct=50)  # motion entry -> OPENING, unconfirmed
-        for _ in range(4):
-            state = self.feed(valid=False, pct=None)
-        assert state.state == "UNKNOWN"
-
     def test_slow_commanded_opening_start_does_not_stall(self):
         # 21:19 incident: a slow opener start keeps the marker inside the
         # closed deadband for ~1.5s; counting those flat frames entered
@@ -608,7 +606,7 @@ class OpeningBlindSpotTests(TestCase):
         # the next deadband frames then confirmed CLOSED on a moving door.
         self.confirm_closed()
         self.feed(command=Command("open", "opening", self.now), pct=0)
-        for _ in range(6):
-            state = self.feed(pct=0)  # motor startup, still in deadband
+        states = [self.feed(pct=0) for _ in range(6)]  # startup, in deadband
+        state = states[-1]
         assert state.state == "OPENING"
         assert state.ha_state == "opening"
